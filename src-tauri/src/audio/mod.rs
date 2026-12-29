@@ -18,7 +18,7 @@ pub fn downmix_to_mono(samples: &[f32], channels: usize) -> Vec<f32> {
 }
 
 /// Pushes samples into the ring buffer from an RT audio callback.
-/// Never blocks: when the buffer is full, the oldest audio is simply lost.
+/// Never blocks: when the buffer is full, the newest audio is simply lost.
 pub fn push_samples(producer: &mut rtrb::Producer<f32>, samples: &[f32]) {
     let n = producer.slots().min(samples.len());
     for &s in &samples[..n] {

@@ -43,6 +43,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The settings the running pipelines depend on
+    pub fn capture_settings(&self) -> (Direction, bool, bool) {
+        (self.direction, self.mic_enabled, self.system_enabled)
+    }
+
     /// Language code passed to whisper
     pub fn whisper_language(&self) -> &'static str {
         match self.direction {

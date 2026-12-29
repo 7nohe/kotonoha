@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use tauri::{AppHandle, Emitter, Manager};
@@ -27,7 +30,31 @@ pub struct TranscribeJob {
 
 #[derive(Clone)]
 pub struct SttEngine {
-    pub job_tx: Sender<TranscribeJob>,
+    job_tx: Sender<TranscribeJob>,
+    /// Jobs submitted but not finished yet
+    pending: Arc<AtomicUsize>,
+}
+
+impl SttEngine {
+    pub fn submit(&self, job: TranscribeJob) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.job_tx.send(job).is_err() {
+            // The whisper thread is gone (model failed to load)
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn has_backlog(&self) -> bool {
+        !self.job_tx.is_empty()
+    }
+
+    /// Blocks until every submitted job is done, or the timeout passes
+    pub fn wait_idle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while self.pending.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 /// Spawns the single inference thread that owns the whisper context (Metal).
@@ -40,13 +67,15 @@ pub fn spawn(
     translation: TranslationQueue,
 ) -> (SttEngine, std::thread::JoinHandle<()>) {
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<TranscribeJob>();
+    let pending = Arc::new(AtomicUsize::new(0));
+    let done = pending.clone();
 
     let handle = std::thread::Builder::new()
         .name("whisper".into())
-        .spawn(move || run(app, model_path, job_rx, translation))
+        .spawn(move || run(app, model_path, job_rx, translation, done))
         .expect("failed to spawn whisper thread");
 
-    (SttEngine { job_tx }, handle)
+    (SttEngine { job_tx, pending }, handle)
 }
 
 fn run(
@@ -54,6 +83,7 @@ fn run(
     model_path: String,
     job_rx: Receiver<TranscribeJob>,
     translation: TranslationQueue,
+    done: Arc<AtomicUsize>,
 ) {
     let mut ctx_params = WhisperContextParameters::default();
     ctx_params.flash_attn(true);
@@ -84,6 +114,7 @@ fn run(
         while let Ok(next) = job_rx.try_recv() {
             pending.push(next);
         }
+        let batch = pending.len();
         let jobs = coalesce(pending);
 
         for job in jobs {
@@ -106,9 +137,10 @@ fn run(
             params.set_print_special(false);
             params.set_print_progress(false);
             params.set_print_realtime(false);
-            if job.kind == JobKind::Partial {
-                params.set_single_segment(true);
-            }
+            // Utterances are far shorter than whisper's 30s window. Without this it
+            // can seek past the last timestamp and encode the trailing silence as a
+            // second window: twice the latency, and silence is what it hallucinates on
+            params.set_single_segment(true);
 
             // whisper always encodes a full 30s window (1500 frames, 50/s) no matter
             // how short the input is; shrinking the encoder context to the actual
@@ -116,9 +148,11 @@ fn run(
             let audio_ctx = (audio.len() / (TARGET_SAMPLE_RATE as usize / 50) + 64).min(1500);
             params.set_audio_ctx(audio_ctx as i32);
 
-            let started = std::time::Instant::now();
+            let is_final = job.kind == JobKind::Final;
+            let started = Instant::now();
             if let Err(e) = state.full(params, &audio) {
                 eprintln!("whisper inference failed: {e}");
+                retract_if_final(&app, &job.utterance_id, job.source, is_final);
                 continue;
             }
             let elapsed_ms = started.elapsed().as_millis();
@@ -135,14 +169,15 @@ fn run(
             }
             let text = text.trim().to_string();
             if text.is_empty() {
+                retract_if_final(&app, &job.utterance_id, job.source, is_final);
                 continue;
             }
             if is_repetitive(&text) {
                 eprintln!("[stt] dropped repetitive hallucination: {text}");
+                retract_if_final(&app, &job.utterance_id, job.source, is_final);
                 continue;
             }
 
-            let is_final = job.kind == JobKind::Final;
             eprintln!(
                 "[stt] {:?} {} ({:.1}s audio, {elapsed_ms}ms): {}",
                 job.source,
@@ -175,7 +210,26 @@ fn run(
                 }
             }
         }
+        done.fetch_sub(batch, Ordering::SeqCst);
     }
+}
+
+/// A final that yields no text still has to end its utterance: partials may
+/// already be on screen, and would otherwise stay there as if still being
+/// spoken. An empty final tells the overlay to remove the row.
+fn retract_if_final(app: &AppHandle, utterance_id: &str, source: SourceKind, is_final: bool) {
+    if !is_final {
+        return;
+    }
+    let _ = app.emit(
+        EV_TRANSCRIPT,
+        TranscriptEvent {
+            utterance_id: utterance_id.to_string(),
+            source,
+            text: String::new(),
+            is_final: true,
+        },
+    );
 }
 
 /// Detects the degenerate repetition loops whisper produces on noise/silence:

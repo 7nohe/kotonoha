@@ -33,6 +33,11 @@ export default function Overlay() {
 
   const applyTranscript = useCallback(
     (ev: TranscriptEvent) => {
+      // An empty final retracts partials that turned out not to be speech
+      if (ev.isFinal && ev.text === "") {
+        setCaptions((prev) => prev.filter((c) => c.utteranceId !== ev.utteranceId));
+        return;
+      }
       touch();
       setError(null);
       setCaptions((prev) => {

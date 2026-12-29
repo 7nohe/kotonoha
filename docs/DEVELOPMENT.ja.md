@@ -30,7 +30,8 @@ system (CATap/SCK) ──┤
                      ▼
         パイプライン worker スレッド (ソースごと)
         ダウンミックス → 16kHz リサンプル (rubato) → Silero VAD セグメンタ
-        (発話中 ~1.5s ごとに PARTIAL、無音 600ms か 12s 上限で FINAL)
+        (発話中 ~1.5s ごとに PARTIAL、無音 600ms か 12s 上限で FINAL。
+         上限のときは末尾 4s の最も静かな所で切り、残りは次の発話へ)
                      ▼
         whisper スレッド ×1 (Metal、推論を直列化、
         古い partial はまとめて破棄)

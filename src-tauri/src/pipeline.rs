@@ -22,18 +22,18 @@ fn next_utterance_id(source: SourceKind) -> String {
 pub struct PipelineHandle {
     stop_flag: Arc<AtomicBool>,
     capture_stop_tx: mpsc::Sender<()>,
-}
-
-impl PipelineHandle {
-    pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
-        let _ = self.capture_stop_tx.send(());
-    }
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for PipelineHandle {
+    /// Stops the capture and waits for the worker, which hands the utterance in
+    /// progress to whisper on its way out (it never blocks for longer than a VAD run)
     fn drop(&mut self) {
-        self.stop();
+        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.capture_stop_tx.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -112,18 +112,45 @@ fn start_with(
     let language = params.language;
     let translate = params.translate;
 
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name(thread_name)
         .spawn(move || {
-            let mut raw = Vec::with_capacity(8192);
+            // Whole frames only: a read ending mid-frame would shift every
+            // following sample to the wrong channel
+            let max_read = 8192 / channels.max(1) * channels.max(1);
+            let mut raw = Vec::with_capacity(max_read);
             let mut current_id: Option<String> = None;
+            let mut submit = |output: SegmenterOutput| {
+                let (kind, audio) = match output {
+                    SegmenterOutput::Partial(a) => (JobKind::Partial, a),
+                    SegmenterOutput::Final(a) => (JobKind::Final, a),
+                };
+                // A backlogged engine drops stale partials anyway — don't even queue them
+                if kind == JobKind::Partial && engine.has_backlog() {
+                    return;
+                }
+                let id = current_id
+                    .get_or_insert_with(|| next_utterance_id(source))
+                    .clone();
+                if kind == JobKind::Final {
+                    current_id = None;
+                }
+                engine.submit(TranscribeJob {
+                    source,
+                    utterance_id: id,
+                    kind,
+                    audio,
+                    language,
+                    translate,
+                });
+            };
 
             while !stop.load(Ordering::Relaxed) {
                 raw.clear();
-                while let Ok(sample) = consumer.pop() {
-                    raw.push(sample);
-                    if raw.len() >= 8192 {
-                        break;
+                let available = consumer.slots().min(max_read);
+                for _ in 0..available - available % channels.max(1) {
+                    if let Ok(sample) = consumer.pop() {
+                        raw.push(sample);
                     }
                 }
                 if raw.is_empty() {
@@ -149,30 +176,14 @@ fn start_with(
                     continue;
                 }
 
-                for output in segmenter.push(&resampled) {
-                    let (kind, audio) = match output {
-                        SegmenterOutput::Partial(a) => (JobKind::Partial, a),
-                        SegmenterOutput::Final(a) => (JobKind::Final, a),
-                    };
-                    // A backlogged engine drops stale partials anyway — don't even queue them
-                    if kind == JobKind::Partial && !engine.job_tx.is_empty() {
-                        continue;
-                    }
-                    let id = current_id
-                        .get_or_insert_with(|| next_utterance_id(source))
-                        .clone();
-                    if kind == JobKind::Final {
-                        current_id = None;
-                    }
-                    let _ = engine.job_tx.send(TranscribeJob {
-                        source,
-                        utterance_id: id,
-                        kind,
-                        audio,
-                        language,
-                        translate,
-                    });
+                if let Some(output) = segmenter.push(&resampled) {
+                    submit(output);
                 }
+            }
+
+            // Keep the words spoken right before capture stopped
+            if let Some(output) = segmenter.flush() {
+                submit(output);
             }
         })
         .map_err(|e| e.to_string())?;
@@ -180,5 +191,6 @@ fn start_with(
     Ok(PipelineHandle {
         stop_flag,
         capture_stop_tx,
+        worker: Some(worker),
     })
 }

@@ -17,6 +17,17 @@ const MAX_UTTERANCE: usize = SR * 12; // 12s
 /// Pre-roll kept while not in speech
 const PRE_ROLL: usize = SR; // 1s
 
+/// Where a force-split may land: anywhere in the last 4s of the buffer
+const SPLIT_SEARCH: usize = SR * 4;
+/// Length of the quiet window a force-split looks for
+const SPLIT_WINDOW: usize = SR * 2 / 10; // 200ms
+/// Tail carried over after an utterance ends, so an onset too short for VAD to
+/// flag yet is not cut off the next utterance
+const TAIL_CARRY: usize = SR * 3 / 10; // 300ms
+/// Peak level below which a chunk is treated as digital silence (-80 dBFS)
+const DIGITAL_SILENCE: f32 = 1e-4;
+
+#[derive(Debug, PartialEq)]
 pub enum SegmenterOutput {
     Partial(Vec<f32>),
     Final(Vec<f32>),
@@ -26,15 +37,15 @@ pub enum SegmenterOutput {
 /// processing time grow linearly (2ms → several seconds), so recreate it periodically.
 const VAD_RECREATE_EVERY: usize = 50;
 
-/// State machine that takes 16kHz mono f32 audio and extracts speech segments with Silero VAD.
+/// Takes 16kHz mono f32 audio and extracts speech segments with Silero VAD.
 pub struct Segmenter {
     vad: WhisperVadContext,
     vad_model_path: String,
     vad_calls: usize,
-    buffer: Vec<f32>,
-    in_speech: bool,
     samples_since_vad: usize,
-    last_partial_at: usize,
+    /// Whether everything pushed since the last tick was digital silence
+    silent_since_vad: bool,
+    state: UtteranceState,
 }
 
 impl Segmenter {
@@ -43,22 +54,29 @@ impl Segmenter {
             vad: create_vad(vad_model_path)?,
             vad_model_path: vad_model_path.to_string(),
             vad_calls: 0,
-            buffer: Vec::with_capacity(MAX_UTTERANCE + SR),
-            in_speech: false,
             samples_since_vad: 0,
-            last_partial_at: 0,
+            silent_since_vad: true,
+            state: UtteranceState::new(),
         })
     }
 
-    pub fn push(&mut self, samples: &[f32]) -> Vec<SegmenterOutput> {
-        self.buffer.extend_from_slice(samples);
+    pub fn push(&mut self, samples: &[f32]) -> Option<SegmenterOutput> {
+        self.state.buffer.extend_from_slice(samples);
         self.samples_since_vad += samples.len();
+        self.silent_since_vad &= is_digital_silence(samples);
 
-        let mut outputs = Vec::new();
         if self.samples_since_vad < VAD_INTERVAL {
-            return outputs;
+            return None;
         }
         self.samples_since_vad = 0;
+
+        // The system tap delivers exact zeros while nothing is playing. Nothing
+        // can start in that, so save the VAD run (it would repeat 3x a second,
+        // for the whole time the app is open).
+        let silent = std::mem::replace(&mut self.silent_since_vad, true);
+        if silent && !self.state.in_speech {
+            return self.state.advance(false, false);
+        }
 
         self.vad_calls += 1;
         if self.vad_calls >= VAD_RECREATE_EVERY {
@@ -68,13 +86,36 @@ impl Segmenter {
             }
         }
 
-        let window_len = self.buffer.len().min(TAIL_WINDOW);
-        let window_start = self.buffer.len() - window_len;
-        let (speech_any, speech_recent) = {
-            let (buffer, vad) = (&self.buffer, &mut self.vad);
-            detect(vad, &buffer[window_start..])
-        };
+        let buffer = &self.state.buffer;
+        let window = &buffer[buffer.len() - buffer.len().min(TAIL_WINDOW)..];
+        let (speech_any, speech_recent) = detect(&mut self.vad, window);
+        self.state.advance(speech_any, speech_recent)
+    }
 
+    /// Ends the utterance in progress, if any (called when capture stops)
+    pub fn flush(&mut self) -> Option<SegmenterOutput> {
+        self.state.flush()
+    }
+}
+
+/// Decides when to emit partials and finals from the VAD verdicts.
+/// Separate from the VAD itself so it can be tested without a model.
+struct UtteranceState {
+    buffer: Vec<f32>,
+    in_speech: bool,
+    last_partial_at: usize,
+}
+
+impl UtteranceState {
+    fn new() -> Self {
+        Self {
+            buffer: Vec::with_capacity(MAX_UTTERANCE + SR),
+            in_speech: false,
+            last_partial_at: 0,
+        }
+    }
+
+    fn advance(&mut self, speech_any: bool, speech_recent: bool) -> Option<SegmenterOutput> {
         if !self.in_speech {
             if speech_any {
                 self.in_speech = true;
@@ -84,24 +125,62 @@ impl Segmenter {
                 let excess = self.buffer.len() - PRE_ROLL;
                 self.buffer.drain(..excess);
             }
-            return outputs;
+            return None;
         }
 
-        let ended = !speech_recent;
-        let too_long = self.buffer.len() >= MAX_UTTERANCE;
-
-        if ended || too_long {
-            let utterance = std::mem::take(&mut self.buffer);
+        if !speech_recent {
+            let carry_from = self.buffer.len() - self.buffer.len().min(TAIL_CARRY);
+            let carry = self.buffer[carry_from..].to_vec();
             self.in_speech = false;
-            self.last_partial_at = 0;
-            outputs.push(SegmenterOutput::Final(utterance));
-        } else if self.buffer.len() - self.last_partial_at >= PARTIAL_EVERY {
-            self.last_partial_at = self.buffer.len();
-            outputs.push(SegmenterOutput::Partial(self.buffer.clone()));
+            return Some(SegmenterOutput::Final(self.take_buffer(carry)));
         }
-        outputs
+
+        if self.buffer.len() >= MAX_UTTERANCE {
+            // Still talking: cut where it is quietest rather than mid-word, and
+            // keep the rest as the beginning of the next utterance
+            let rest = self.buffer.split_off(quietest_split(&self.buffer));
+            return Some(SegmenterOutput::Final(self.take_buffer(rest)));
+        }
+
+        if self.buffer.len() - self.last_partial_at >= PARTIAL_EVERY {
+            self.last_partial_at = self.buffer.len();
+            return Some(SegmenterOutput::Partial(self.buffer.clone()));
+        }
+        None
     }
 
+    fn flush(&mut self) -> Option<SegmenterOutput> {
+        if !std::mem::replace(&mut self.in_speech, false) {
+            return None;
+        }
+        Some(SegmenterOutput::Final(self.take_buffer(Vec::new())))
+    }
+
+    /// Returns the buffered audio and starts the next buffer from `rest`
+    fn take_buffer(&mut self, rest: Vec<f32>) -> Vec<f32> {
+        self.last_partial_at = 0;
+        std::mem::replace(&mut self.buffer, rest)
+    }
+}
+
+fn is_digital_silence(samples: &[f32]) -> bool {
+    samples.iter().all(|s| s.abs() < DIGITAL_SILENCE)
+}
+
+/// Middle of the quietest SPLIT_WINDOW within the last SPLIT_SEARCH samples.
+/// Ties go to the latest window, keeping the finalized part as long as possible.
+fn quietest_split(buffer: &[f32]) -> usize {
+    const STEP: usize = SR / 50; // 20ms
+    let mut best = (f32::INFINITY, buffer.len());
+    let mut start = buffer.len().saturating_sub(SPLIT_SEARCH);
+    while start + SPLIT_WINDOW <= buffer.len() {
+        let energy: f32 = buffer[start..start + SPLIT_WINDOW].iter().map(|s| s * s).sum();
+        if energy <= best.0 {
+            best = (energy, start + SPLIT_WINDOW / 2);
+        }
+        start += STEP;
+    }
+    best.1
 }
 
 fn create_vad(model_path: &str) -> Result<WhisperVadContext, String> {
@@ -137,4 +216,75 @@ fn detect(vad: &mut WhisperVadContext, window: &[f32]) -> (bool, bool) {
         }
     }
     (any, recent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TICK: usize = VAD_INTERVAL;
+
+    /// Feeds one VAD tick worth of `level` audio with the given verdict
+    fn tick(s: &mut UtteranceState, level: f32, any: bool, recent: bool) -> Option<SegmenterOutput> {
+        s.buffer.extend(std::iter::repeat(level).take(TICK));
+        s.advance(any, recent)
+    }
+
+    #[test]
+    fn silence_keeps_only_the_pre_roll() {
+        let mut s = UtteranceState::new();
+        for _ in 0..20 {
+            assert_eq!(tick(&mut s, 0.0, false, false), None);
+        }
+        assert_eq!(s.buffer.len(), PRE_ROLL);
+    }
+
+    #[test]
+    fn utterance_end_carries_the_tail_into_the_next_one() {
+        let mut s = UtteranceState::new();
+        tick(&mut s, 0.5, true, true);
+        tick(&mut s, 0.5, true, true);
+        // 0.1 stands for an onset VAD has not flagged yet
+        let Some(SegmenterOutput::Final(audio)) = tick(&mut s, 0.1, true, false) else {
+            panic!("expected a final");
+        };
+        assert_eq!(audio.len(), TICK * 3);
+        assert_eq!(s.buffer, vec![0.1; TAIL_CARRY]);
+        assert!(!s.in_speech);
+    }
+
+    #[test]
+    fn long_speech_is_cut_at_the_pause_without_losing_audio() {
+        let mut s = UtteranceState::new();
+        let mut finals = Vec::new();
+        let ticks = MAX_UTTERANCE / TICK;
+        for i in 0..ticks {
+            // A short breath 1.5s before the forced cut
+            let level = if i == ticks - 5 { 0.001 } else { 0.5 };
+            if let Some(SegmenterOutput::Final(a)) = tick(&mut s, level, true, true) {
+                finals.push(a);
+            }
+        }
+        assert_eq!(finals.len(), 1);
+        let breath = (ticks - 5) * TICK..(ticks - 4) * TICK;
+        assert!(breath.contains(&finals[0].len()));
+        assert_eq!(finals[0].len() + s.buffer.len(), ticks * TICK);
+        assert!(s.in_speech, "the rest continues as the next utterance");
+    }
+
+    #[test]
+    fn flush_finalizes_only_speech_in_progress() {
+        let mut s = UtteranceState::new();
+        tick(&mut s, 0.0, false, false);
+        assert_eq!(s.flush(), None);
+        tick(&mut s, 0.5, true, true);
+        assert!(matches!(s.flush(), Some(SegmenterOutput::Final(_))));
+        assert_eq!(s.flush(), None);
+    }
+
+    #[test]
+    fn digital_silence_is_told_from_a_quiet_room() {
+        assert!(is_digital_silence(&[0.0; 100]));
+        assert!(!is_digital_silence(&[0.0, 0.0005, 0.0]));
+    }
 }

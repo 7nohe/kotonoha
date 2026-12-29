@@ -47,19 +47,24 @@ pub fn get_config(app: AppHandle) -> Config {
     app.state::<AppState>().config.lock().unwrap().clone()
 }
 
-/// Saves the configuration. Restarts the pipelines with the new settings if capturing.
+/// How long an auto-export waits for the last utterance to be transcribed
+const EXPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Saves the configuration. Restarts the pipelines if capturing and the change
+/// affects them (a restart drops audio, so unrelated settings must not cause one).
 #[tauri::command]
 pub async fn set_config(app: AppHandle, config: Config) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let was_capturing = is_capturing(&app);
 
-        {
+        let previous = {
             let state = app.state::<AppState>();
-            *state.config.lock().unwrap() = config.clone();
-        }
+            let mut current = state.config.lock().unwrap();
+            std::mem::replace(&mut *current, config.clone())
+        };
         config::save(&app, &config)?;
 
-        if was_capturing {
+        if was_capturing && previous.capture_settings() != config.capture_settings() {
             stop_capture_impl(&app)?;
             start_capture_impl(&app)?;
         }
@@ -238,10 +243,19 @@ pub async fn stop_capture(app: AppHandle) -> Result<(), String> {
 
     // Auto-export runs only on a real user-initiated stop with something to
     // export, never on the stop/start cycle set_config performs
-    if !was_capturing || app.state::<AppState>().history.is_empty() {
+    let auto_export = app.state::<AppState>().config.lock().unwrap().auto_export;
+    if !was_capturing || auto_export == AutoExport::Off {
         return Ok(());
     }
-    let auto_export = app.state::<AppState>().config.lock().unwrap().auto_export;
+    let engine = app.state::<AppState>().stt_engine.lock().unwrap().clone();
+    if let Some(engine) = engine {
+        tauri::async_runtime::spawn_blocking(move || engine.wait_idle(EXPORT_WAIT))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    if app.state::<AppState>().history.is_empty() {
+        return Ok(());
+    }
     match auto_export {
         AutoExport::Off => {}
         AutoExport::Transcript => export_and_reveal(app, false),
@@ -269,6 +283,10 @@ fn start_capture_impl(app: &AppHandle) -> Result<(), String> {
         }
         guard.as_ref().unwrap().clone()
     };
+
+    if translate {
+        translate::queue::preload(app.clone());
+    }
 
     let engine = {
         let mut guard = state.stt_engine.lock().unwrap();
@@ -333,7 +351,8 @@ pub fn shutdown(app: &AppHandle) {
     drop(state.stt_engine.lock().unwrap().take());
     let handle = state.stt_thread.lock().unwrap().take();
     if let Some(handle) = handle {
-        // Bounded by the in-flight inference (~a second at most)
+        // Bounded by the in-flight inference plus the utterance that stopping
+        // the pipelines flushed (~a second each at most)
         let _ = handle.join();
     }
 }

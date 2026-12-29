@@ -30,7 +30,8 @@ system (CATap/SCK) ──┤
                      ▼
         pipeline worker thread (per source)
         downmix → 16kHz resample (rubato) → Silero VAD segmenter
-        (~1.5s PARTIAL jobs while speaking; FINAL on 600ms silence or 12s cap)
+        (~1.5s PARTIAL jobs while speaking; FINAL on 600ms silence or 12s cap;
+         the cap cuts at the quietest point of the last 4s and carries the rest over)
                      ▼
         single whisper thread (Metal, serialized inference,
         stale partials coalesced away)

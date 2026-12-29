@@ -28,6 +28,30 @@ impl TranslationQueue {
     }
 }
 
+/// The configured model or, if none is, the first one Ollama has installed
+/// (remembered from then on)
+async fn resolve_model(app: &AppHandle) -> Option<String> {
+    let configured = app.state::<AppState>().config.lock().unwrap().ollama_model.clone();
+    if configured.is_some() {
+        return configured;
+    }
+    let first = super::ollama::list_models().await.ok()?.into_iter().next()?;
+    app.state::<AppState>().config.lock().unwrap().ollama_model = Some(first.clone());
+    Some(first)
+}
+
+/// Loads the translation model in the background. Failures stay silent here:
+/// the first real request reports them.
+pub fn preload(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        if let Some(model) = resolve_model(&app).await {
+            if let Err(e) = super::ollama::preload(&model).await {
+                eprintln!("[translate] preload failed: {e}");
+            }
+        }
+    });
+}
+
 /// Spawns the Ollama translation worker (on tauri's tokio runtime).
 pub fn spawn(app: AppHandle) -> TranslationQueue {
     let (tx, mut rx) = mpsc::channel::<TranslationRequest>(16);
@@ -36,37 +60,15 @@ pub fn spawn(app: AppHandle) -> TranslationQueue {
         let mut warned = false;
 
         while let Some(req) = rx.recv().await {
-            let model = {
-                let state = app.state::<AppState>();
-                let config = state.config.lock().unwrap();
-                config.ollama_model.clone()
-            };
-            // No model configured: use the first one Ollama has installed
-            let model = match model {
-                Some(m) => m,
-                None => {
-                    let first = super::ollama::list_models()
-                        .await
-                        .ok()
-                        .and_then(|models| models.into_iter().next());
-                    match first {
-                        Some(m) => {
-                            let state = app.state::<AppState>();
-                            state.config.lock().unwrap().ollama_model = Some(m.clone());
-                            m
-                        }
-                        None => {
-                            if !warned {
-                                emit_pipeline_error(
-                                    &app,
-                                    "Ollama が起動していないかモデルがありません。翻訳をスキップします。",
-                                );
-                                warned = true;
-                            }
-                            continue;
-                        }
-                    }
+            let Some(model) = resolve_model(&app).await else {
+                if !warned {
+                    emit_pipeline_error(
+                        &app,
+                        "Ollama が起動していないかモデルがありません。翻訳をスキップします。",
+                    );
+                    warned = true;
                 }
+                continue;
             };
 
             // Coalesce streamed tokens: emitting one IPC event per token floods

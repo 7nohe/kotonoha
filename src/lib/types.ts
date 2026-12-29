@@ -14,6 +14,7 @@ export interface Caption {
 export interface TranscriptEvent {
   utteranceId: string;
   source: Source;
+  /** Empty with isFinal: the utterance yielded no text, remove its caption */
   text: string;
   isFinal: boolean;
 }

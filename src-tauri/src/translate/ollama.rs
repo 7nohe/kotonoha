@@ -6,6 +6,9 @@ use serde_json::json;
 
 const BASE_URL: &str = "http://localhost:11434";
 
+/// How long Ollama keeps the model in memory after a request
+const KEEP_ALIVE: &str = "30m";
+
 /// Shared HTTP client (connection pool reused across all requests)
 pub static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
@@ -95,7 +98,7 @@ async fn chat_request(
             { "role": "user", "content": user },
         ],
         "stream": stream,
-        "keep_alive": "30m",
+        "keep_alive": KEEP_ALIVE,
         "options": options,
     });
 
@@ -212,6 +215,34 @@ pub async fn summarize(model: &str, transcript: &str) -> Result<String, String> 
     }
 }
 
+/// Loads the model into memory ahead of the first request (an empty chat does
+/// just that), so the first caption does not wait for a cold start.
+pub async fn preload(model: &str) -> Result<(), String> {
+    HTTP.post(format!("{BASE_URL}/api/chat"))
+        .json(&json!({ "model": model, "messages": [], "keep_alive": KEEP_ALIVE }))
+        .send()
+        .await
+        .and_then(|res| res.error_for_status())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Splits a byte stream into complete lines. Works on bytes because a network
+/// chunk can end in the middle of a multi-byte Japanese character.
+#[derive(Default)]
+struct LineBuffer(Vec<u8>);
+
+impl LineBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        self.0.extend_from_slice(chunk);
+    }
+
+    fn next_line(&mut self) -> Option<Vec<u8>> {
+        let end = self.0.iter().position(|&b| b == b'\n')?;
+        Some(self.0.drain(..=end).collect())
+    }
+}
+
 /// Streams a translation of English text into Japanese.
 /// Calls on_delta(delta, done) as each token arrives.
 pub async fn translate_stream(
@@ -222,16 +253,14 @@ pub async fn translate_stream(
     let res = chat_request(model, SYSTEM_PROMPT, text, true, json!({ "temperature": 0.0 }), None).await?;
 
     let mut stream = res.bytes_stream();
-    let mut line_buf = String::new();
+    let mut lines = LineBuffer::default();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| format!("Ollama ストリームエラー: {e}"))?;
-        line_buf.push_str(&String::from_utf8_lossy(&chunk));
+        lines.push(&chunk);
 
-        // NDJSON: parse each complete line in place, then drop it from the buffer
-        while let Some(pos) = line_buf.find('\n') {
-            let parsed = serde_json::from_str::<ChatChunk>(line_buf[..pos].trim()).ok();
-            line_buf.drain(..=pos);
-            let Some(parsed) = parsed else { continue };
+        // NDJSON: one JSON object per line
+        while let Some(line) = lines.next_line() {
+            let Ok(parsed) = serde_json::from_slice::<ChatChunk>(&line) else { continue };
             let delta = parsed.message.map(|m| m.content).unwrap_or_default();
             if !delta.is_empty() || parsed.done {
                 on_delta(delta, parsed.done);
@@ -247,6 +276,20 @@ pub async fn translate_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_buffer_survives_chunks_cut_inside_a_character() {
+        let bytes = "こんにちは\n世界\n残り".as_bytes();
+        let mut lines = LineBuffer::default();
+        let mut out = Vec::new();
+        for chunk in bytes.chunks(4) {
+            lines.push(chunk);
+            while let Some(line) = lines.next_line() {
+                out.push(String::from_utf8(line).unwrap());
+            }
+        }
+        assert_eq!(out, ["こんにちは\n", "世界\n"]);
+    }
 
     #[test]
     fn split_chunks_respects_line_boundaries() {
