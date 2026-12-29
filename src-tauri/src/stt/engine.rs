@@ -203,10 +203,13 @@ fn run(
                     .push_final(job.utterance_id.clone(), job.source, text.clone());
 
                 if job.translate {
-                    translation.submit(TranslationRequest {
-                        utterance_id: job.utterance_id,
-                        text,
-                    });
+                    translation.submit(
+                        &app,
+                        TranslationRequest {
+                            utterance_id: job.utterance_id,
+                            text,
+                        },
+                    );
                 }
             }
         }

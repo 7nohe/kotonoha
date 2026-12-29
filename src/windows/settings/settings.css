@@ -1,47 +1,149 @@
+/* Follows the system appearance, like the rest of macOS */
 .settings-root {
+  --bg: #f2f3f2;
+  --surface: #ffffff;
+  --text: #17201e;
+  --muted: #59645f;
+  --line: #dfe4e2;
+  --control: #e3e8e6;
+  --accent: #0f6b5d;
+  --on: #28a08e;
+  --danger: #b42318;
+  --warn: #8a5300;
+
   width: 100%;
   height: 100%;
-  padding: 28px 24px;
-  background: #161619;
-  color: rgba(255, 255, 255, 0.92);
+  padding: 12px 20px 24px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
   display: flex;
   flex-direction: column;
-  gap: 26px;
+  gap: 16px;
   overflow-y: auto;
 }
 
-.settings-header h1 {
-  font-size: 21px;
-  font-weight: 700;
-  letter-spacing: 0.02em;
+@media (prefers-color-scheme: dark) {
+  .settings-root {
+    --bg: #1d2120;
+    --surface: #2a302e;
+    --text: #edf2f0;
+    --muted: #a9b5b0;
+    --line: #3a4340;
+    --control: #3c4542;
+    --accent: #1b8674;
+    --danger: #fca5a5;
+    --warn: #fcd34d;
+  }
 }
 
-.settings-header p {
-  margin-top: 4px;
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.45);
+.settings-root button,
+.settings-root select {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.settings-root :is(button, select, input):focus-visible {
+  outline: 2px solid var(--on);
+  outline-offset: 2px;
+}
+
+.settings-root button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ---- Tabs ---- */
+.tabs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.tab {
+  padding: 5px 14px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+}
+
+.settings-root .tab {
+  color: var(--muted);
+}
+
+.settings-root .tab[aria-selected="true"] {
+  background: var(--control);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ---- Groups and rows ---- */
+.group-title {
+  margin: 0 0 6px 2px;
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .group {
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.row {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 42px;
+  padding: 8px 12px;
 }
 
-.group-label {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: rgba(255, 255, 255, 0.4);
+.row + .row {
+  border-top: 1px solid var(--line);
 }
 
-/* Segmented control */
+.row-label small {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.note {
+  margin: 6px 2px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.value {
+  color: var(--muted);
+}
+
+.warn {
+  color: var(--warn);
+}
+
+.status {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--control);
+}
+
+/* ---- Controls ---- */
+.row select {
+  max-width: 220px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 7px;
+  background: var(--control);
+}
+
 .segmented {
   display: flex;
   padding: 3px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.07);
 }
 
 .seg {
@@ -50,178 +152,175 @@
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.6);
-  font-size: 13px;
-  cursor: pointer;
-  transition:
-    background 0.18s,
-    color 0.18s;
 }
 
-.seg.active {
-  background: rgba(255, 255, 255, 0.14);
-  color: #fff;
+.seg[aria-pressed="true"] {
+  background: var(--control);
   font-weight: 600;
 }
 
-/* Rows */
-.row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 14px;
-  padding: 6px 0;
-}
-
-.row select {
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.7);
-  border: none;
-  border-radius: 7px;
-  padding: 6px 10px;
-  font-size: 13px;
-}
-
-/* Toggle switch */
 .switch {
   position: relative;
-  width: 42px;
-  height: 25px;
+  flex: none;
+  width: 38px;
+  height: 22px;
   border: none;
-  border-radius: 13px;
-  background: rgba(255, 255, 255, 0.15);
-  cursor: pointer;
-  transition: background 0.2s;
+  border-radius: 11px;
+  background: var(--control);
 }
 
 .switch::after {
   content: "";
   position: absolute;
-  top: 2.5px;
-  left: 3px;
-  width: 20px;
-  height: 20px;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
   border-radius: 50%;
   background: #fff;
-  transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transition: left 0.15s;
 }
 
-.switch.on {
-  background: #2dd4bf;
+.switch[aria-checked="true"] {
+  background: var(--on);
 }
 
-.switch.on::after {
-  transform: translateX(16px);
+.switch[aria-checked="true"]::after {
+  left: 18px;
 }
 
-.hint {
-  font-size: 11px;
-  color: rgba(255, 255, 255, 0.35);
-}
-
-.status-bad {
-  font-size: 12px;
-  color: #fbbf24;
-}
-
-/* ---- Onboarding ---- */
-.onboarding {
+.slider {
   display: flex;
-  flex-direction: column;
-  gap: 24px;
+  align-items: center;
+  gap: 10px;
 }
 
-.dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.2);
-  margin-right: 9px;
-  vertical-align: 1px;
+.slider input {
+  width: 150px;
+  accent-color: var(--on);
 }
 
-.dot.ok {
-  background: #34d399;
-  box-shadow: 0 0 6px rgba(52, 211, 153, 0.6);
+.slider output {
+  width: 42px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
 }
 
-.size {
-  color: rgba(255, 255, 255, 0.35);
-  font-size: 12px;
+.actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
 }
 
 .action {
+  white-space: nowrap;
+  padding: 5px 11px;
   border: none;
   border-radius: 7px;
-  padding: 6px 14px;
-  font-size: 12px;
-  font-weight: 600;
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff;
-  cursor: pointer;
-  transition: background 0.15s;
+  background: var(--control);
 }
 
-.action:hover {
-  background: rgba(255, 255, 255, 0.2);
-}
-
-.action:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-/* ---- Stored sessions ---- */
-.session-list {
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.session-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 5px 0;
+.settings-root .action {
   font-size: 13px;
 }
 
-.session-title {
-  color: rgba(255, 255, 255, 0.75);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.settings-root .action.danger {
+  color: var(--danger);
 }
 
-.session-actions {
-  display: flex;
-  gap: 6px;
-  flex-shrink: 0;
+.primary {
+  padding: 9px 22px;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent);
 }
 
-.action.danger {
-  background: rgba(248, 113, 113, 0.16);
-  color: #fca5a5;
-}
-
-.action.danger:hover {
-  background: rgba(248, 113, 113, 0.28);
+.settings-root .primary {
+  color: #fff;
+  font-weight: 600;
 }
 
 .progress {
-  width: 140px;
-  height: 6px;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.1);
+  height: 8px;
+  border-radius: 4px;
+  background: var(--control);
   overflow: hidden;
 }
 
 .progress-bar {
   height: 100%;
-  border-radius: 3px;
-  background: linear-gradient(to right, #2dd4bf, #34d399);
+  background: var(--on);
   transition: width 0.3s ease;
+}
+
+/* ---- Caption preview ---- */
+.preview {
+  padding: 20px 14px 14px;
+  border-radius: 10px;
+  /* A bright half and a dark half: the bar has to read on both */
+  background: linear-gradient(105deg, #fbfbf9 50%, #38424a 50%);
+}
+
+.preview div {
+  padding: 8px 12px;
+  border-radius: 11px;
+  color: #fff;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.preview span {
+  margin-right: 10px;
+  font-size: 13px;
+  color: #5eead4;
+}
+
+/* ---- Onboarding ---- */
+.onboarding {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding-top: 34px;
+  text-align: center;
+}
+
+.onboarding h1 {
+  font-size: 21px;
+  line-height: 1.4;
+}
+
+.leaf {
+  width: 76px;
+  height: 72px;
+}
+
+.light-model {
+  display: flex;
+  white-space: nowrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.onboarding-foot {
+  width: 100%;
+  margin-top: auto;
+}
+
+.download {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--surface);
+  text-align: left;
+}
+
+.download .progress,
+.download .action {
+  margin-top: 6px;
 }

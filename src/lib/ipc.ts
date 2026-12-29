@@ -41,6 +41,12 @@ export const requestMicrophonePermission = () =>
 export const requestScreenRecordingPermission = () =>
   invoke<void>("request_screen_recording_permission");
 
+/** Makes macOS ask for System Audio Recording (macOS 14.4+) */
+export const requestSystemAudioPermission = () =>
+  invoke<void>("request_system_audio_permission");
+
+export const resetOverlayPosition = () => invoke<void>("reset_overlay_position");
+
 export const listWhisperModels = () => invoke<WhisperModelInfo[]>("list_whisper_models");
 
 export const downloadWhisperModel = (file: string) =>
@@ -70,3 +76,4 @@ export const onTranslation = onEvent<TranslationEvent>("translation");
 export const onPipelineError = onEvent<string>("pipeline-error");
 export const onDownloadProgress = onEvent<DownloadProgress>("model-download-progress");
 export const onCaptureState = onEvent<boolean>("capture-state");
+export const onConfigChanged = onEvent<Config>("config-changed");

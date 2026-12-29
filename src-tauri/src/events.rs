@@ -6,6 +6,7 @@ pub const EV_TRANSCRIPT: &str = "transcript";
 pub const EV_TRANSLATION: &str = "translation";
 pub const EV_CAPTURE_STATE: &str = "capture-state";
 pub const EV_PIPELINE_ERROR: &str = "pipeline-error";
+pub const EV_CONFIG_CHANGED: &str = "config-changed";
 pub const EV_DOWNLOAD_PROGRESS: &str = "model-download-progress";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -46,6 +47,7 @@ pub struct TranscriptEvent {
 #[serde(rename_all = "camelCase")]
 pub struct TranslationEvent {
     pub utterance_id: String,
+    /// Empty in every event up to `done`: there is no translation, show the original
     pub delta: String,
     pub done: bool,
 }

@@ -1,3 +1,4 @@
+/* Padding must match PAD_X / PAD_TOP / PAD_BOTTOM in overlay.rs */
 .overlay-root {
   width: 100%;
   height: 100%;
@@ -8,180 +9,178 @@
   padding: 8px 12px 14px;
 }
 
-/* ---- Dark glass pill ---- */
-.pill {
-  position: relative;
-  min-width: 340px;
-  max-width: 616px;
-  padding: 13px 20px 12px;
-  border-radius: 22px;
-  background: rgba(12, 12, 16, 0.55);
-  backdrop-filter: blur(24px) saturate(1.5);
-  -webkit-backdrop-filter: blur(24px) saturate(1.5);
-  border: 0.5px solid rgba(255, 255, 255, 0.1);
-  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.12);
-  transition:
-    opacity 0.7s ease,
-    transform 0.7s ease;
-}
-
-.pill.idle {
-  opacity: 0.14;
-  transform: scale(0.97);
-}
-
-/* Root-based so the pill stays lit while the cursor is on the toolbar row */
-.overlay-root:hover .pill {
-  opacity: 1;
-  transform: scale(1);
-}
-
-/* ---- Collapsed chip ---- */
-.pill.collapsed {
-  min-width: 0;
-  padding: 5px;
-}
-
-.chip-row {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-/* ---- Caption rows ---- */
-.captions {
+/* Sized by its own content, not by the window: the window follows this element */
+.overlay-content {
+  flex: none;
+  width: max-content;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  gap: 7px;
-  /* Anchor to the bottom and clip overflowing old rows at the top with a fade,
-     so tall caption stacks stay bounded. Fixed value: the window now sizes
-     itself to the pill, so viewport units would feed back into the layout. */
-  max-height: 240px;
-  overflow: hidden;
-  padding-top: 20px;
-  mask-image: linear-gradient(to bottom, transparent 0, black 20px);
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 20px);
+  align-items: center;
 }
 
-.caption {
-  flex-shrink: 0;
-  display: flex;
-  gap: 12px;
-  animation: row-enter 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+/* ---- Caption bar ---- */
+/* Fixed width, and fixed line counts below: the window is resized by the
+   backend in two steps, so a bar that hugged the text would jitter on every
+   partial. No backdrop-filter: it cannot reach the apps behind the window, so
+   the background has to carry the contrast on its own. */
+.bar,
+.chip {
+  background: rgba(22, 27, 26, var(--bar-opacity));
+  border: 0.5px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  color: #fff;
 }
 
-@keyframes row-enter {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+.bar {
+  --main-size: calc(21px * var(--text-scale));
+  --small-size: calc(14px * var(--text-scale));
+  width: 680px;
+  padding: 11px 22px 13px 20px;
+  border-radius: 18px;
 }
 
-.accent {
-  flex: none;
-  width: 3px;
-  border-radius: 2px;
-  margin: 3px 0;
+.line {
+  display: grid;
+  grid-template-columns: calc(44px * var(--text-scale)) minmax(0, 1fr);
 }
 
-.accent.mic {
-  background: linear-gradient(to bottom, #5eead4, #2dd4bf);
+/* Lets a drag that starts on the text move the bar */
+.line * {
+  pointer-events: none;
 }
 
-.accent.system {
-  background: rgba(255, 255, 255, 0.14);
-}
-
-.caption-body {
-  min-width: 0;
-}
-
-.original {
-  font-size: 13px;
-  line-height: 1.4;
-  color: rgba(255, 255, 255, 0.52);
-  letter-spacing: 0.01em;
-  margin-bottom: 2px;
-}
-
-.main-text {
-  font-size: 17px;
+.speaker {
+  font-size: calc(13px * var(--text-scale));
   font-weight: 600;
+  line-height: calc(var(--small-size) * 1.5);
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.mic .speaker {
+  color: #5eead4;
+}
+
+.older {
+  font-size: var(--small-size);
   line-height: 1.5;
-  color: rgba(255, 255, 255, 0.96);
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  color: rgba(255, 255, 255, 0.74);
+}
+
+.older + .current {
+  margin-top: 6px;
+}
+
+.older-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A box of a fixed number of lines. Text starts at the top; once it outgrows
+   the box, the oldest lines scroll out so the newest words stay visible. */
+.tail {
+  position: relative;
+  overflow: hidden;
   overflow-wrap: anywhere;
 }
 
-.caption.partial .main-text {
-  color: rgba(255, 255, 255, 0.55);
-  font-weight: 500;
+.tail > div {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  min-height: 100%;
 }
 
-/* Streaming caret */
-.caret {
-  display: inline-block;
-  width: 2px;
-  height: 1.05em;
-  margin-left: 3px;
-  vertical-align: text-bottom;
-  background: rgba(255, 255, 255, 0.85);
-  border-radius: 1px;
-  animation: blink 1s steps(2, start) infinite;
+.original {
+  height: calc(var(--small-size) * 1.5);
+  font-size: var(--small-size);
+  line-height: 1.5;
+  color: rgba(255, 255, 255, 0.74);
 }
 
-@keyframes blink {
-  to {
-    visibility: hidden;
-  }
+.main-text {
+  height: calc(var(--main-size) * 1.45 * 2);
+  font-size: var(--main-size);
+  font-weight: 600;
+  line-height: 1.45;
 }
 
-/* ---- Idle indicator ---- */
-.empty-hint {
+/* Line the speaker up with the main text when no transcript line is above it */
+.current:not(:has(.original)) .speaker {
+  line-height: calc(var(--main-size) * 1.45);
+}
+
+.main-text.tall {
+  height: calc(var(--main-size) * 1.45 * 2 + var(--small-size) * 1.5);
+}
+
+.unsettled {
+  color: rgba(255, 255, 255, 0.64);
+}
+
+.hint,
+.error {
+  font-size: var(--small-size);
+  line-height: 1.5;
+}
+
+.hint {
   display: flex;
   align-items: center;
   gap: 9px;
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.45);
-  padding: 2px 2px;
+  color: rgba(255, 255, 255, 0.74);
+}
+
+.error {
+  color: #fcd34d;
+  overflow-wrap: anywhere;
+}
+
+.error + .line {
+  margin-top: 6px;
 }
 
 .rec-dot {
-  display: inline-block;
+  flex: none;
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.25);
-  transition: background 0.3s;
+  background: rgba(255, 255, 255, 0.4);
 }
 
 .rec-dot.on {
   background: #f87171;
-  box-shadow: 0 0 8px rgba(248, 113, 113, 0.7);
-  animation: pulse 2.4s ease-in-out infinite;
 }
 
-@keyframes pulse {
-  50% {
-    opacity: 0.5;
-  }
+/* ---- Collapsed chip ---- */
+.chip {
+  display: flex;
+  align-items: center;
+  padding: 3px 5px 3px 3px;
+  border-radius: 20px;
+}
+
+.chip-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 9px 0 3px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
 }
 
 /* ---- Hover toolbar ---- */
-/* Sits in its own row above the pill so it never covers captions or the
-   idle hint. Hidden it takes no space; on hover the wrapper grows and the
-   window (sized to the wrapper) extends upward, pill staying put. */
-.overlay-content {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
+/* Sits in its own row above the bar so it never covers captions. Hidden it
+   takes no space; on hover the wrapper grows and the window (sized to the
+   wrapper) extends upward, bar staying put. */
 .toolbar {
   display: none;
   align-self: flex-end;
@@ -189,10 +188,8 @@
   gap: 4px;
   padding: 4px;
   border-radius: 12px;
-  background: rgba(12, 12, 16, 0.65);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
-  border: 0.5px solid rgba(255, 255, 255, 0.1);
+  background: rgba(22, 27, 26, 0.92);
+  border: 0.5px solid rgba(255, 255, 255, 0.16);
 }
 
 .overlay-root:hover .toolbar {
@@ -208,24 +205,29 @@
   border: none;
   border-radius: 8px;
   background: transparent;
-  color: rgba(255, 255, 255, 0.75);
+  color: rgba(255, 255, 255, 0.85);
   font-size: 14px;
   cursor: pointer;
-  transition: background 0.15s;
 }
 
-.tool:hover {
+.tool:hover,
+.chip-button:hover {
   background: rgba(255, 255, 255, 0.12);
 }
 
-.tool-active {
-  background: rgba(248, 113, 113, 0.14);
+.chip-button:hover {
+  border-radius: 14px;
+}
+
+.tool:focus-visible,
+.chip-button:focus-visible {
+  outline: 2px solid #5eead4;
 }
 
 .grip {
   cursor: grab;
   font-size: 13px;
-  color: rgba(255, 255, 255, 0.5);
+  color: rgba(255, 255, 255, 0.6);
 }
 
 .grip:active {

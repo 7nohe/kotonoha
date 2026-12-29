@@ -5,6 +5,8 @@ export interface Caption {
   source: Source;
   /** Transcribed original text (Japanese in ja mode, English in en→ja mode) */
   original: string;
+  /** Length of the leading part of `original` that the last pass left unchanged */
+  stableLength: number;
   /** Streaming translation from Ollama (en→ja mode only) */
   translation?: string;
   isFinal: boolean;
@@ -36,6 +38,14 @@ export interface Config {
   micEnabled: boolean;
   systemEnabled: boolean;
   autoExport: AutoExport;
+  /** Caption text size in percent */
+  textSize: number;
+  /** Opacity of the caption bar's background in percent */
+  barOpacity: number;
+  /** Show the English transcript above its translation */
+  showOriginal: boolean;
+  /** Shrink to one line while nobody is speaking */
+  shrinkWhenIdle: boolean;
 }
 
 export interface SessionInfo {
@@ -49,6 +59,8 @@ export interface SessionInfo {
 export interface PermissionStatus {
   microphone: boolean;
   screenRecording: boolean;
+  /** Whether this macOS can only capture system audio via Screen Recording */
+  needsScreenRecording: boolean;
 }
 
 export interface WhisperModelInfo {

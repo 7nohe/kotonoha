@@ -51,7 +51,7 @@ Key modules under `src-tauri/src/`:
 | `audio/` | mic (cpal), system (SCK), system_catap (Core Audio taps), resampler |
 | `stt/` | whisper engine thread, VAD segmenter, model catalog & downloads |
 | `translate/` | Ollama client (chat/streaming/summary), translation queue |
-| `overlay.rs` | NSPanel conversion, window level/collection behavior, positioning, content-sized window (the window hugs the pill, so clicks outside it reach apps underneath) |
+| `overlay.rs` | NSPanel conversion, window level/collection behavior, positioning, content-sized window (the window hugs the caption bar, so clicks outside it reach apps underneath) |
 | `history.rs` | Session transcript accumulation, JSONL write-through persistence (`app_data_dir/sessions/`), stored-session listing/export, Markdown export |
 
 ## Code signing during development
@@ -67,6 +67,7 @@ Permissions then persist across rebuilds.
 ## Hard-won notes (read before touching these areas)
 
 - **Overlay window**: do **not** set `alwaysOnTop` / `visibleOnAllWorkspaces` in `tauri.conf.json` — Tauri re-applies the collection behavior after setup and wipes `fullScreenAuxiliary` (the flag that keeps the panel above full-screen apps). All panel configuration lives in `src-tauri/src/overlay.rs`. Window positioning must be done in logical coordinates; mixing physical pixels across monitors with different scale factors places the window off-screen.
+- **Caption bar size**: the bar has a fixed 680px width and fixed line counts. The window is resized in two steps (`set_size`, then `set_position`), so a bar that grew and shrank with the text would jitter on every partial. CSS `backdrop-filter` cannot reach the apps behind the window either, so the background opacity alone carries the contrast (`src/windows/overlay/overlay.css`).
 - **whisper.cpp VAD**: `WhisperVadContext` slows down linearly with each call, so the segmenter recreates it periodically (`stt/segmenter.rs`).
 - **Quit path**: the whisper thread must be joined before process exit — tearing down while the ggml Metal context is alive aborts in static destructors (`commands::shutdown`).
 - **Swift rpath**: the screencapturekit crate embeds a Swift bridge; the binary needs an rpath to `/usr/lib/swift` (`build.rs`).

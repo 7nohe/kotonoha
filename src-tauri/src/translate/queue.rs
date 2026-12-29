@@ -21,11 +21,26 @@ pub struct TranslationQueue {
 
 impl TranslationQueue {
     /// Called from the STT thread. Never blocks, even if the queue is congested.
-    pub fn submit(&self, req: TranslationRequest) {
+    pub fn submit(&self, app: &AppHandle, req: TranslationRequest) {
+        let utterance_id = req.utterance_id.clone();
         if self.tx.try_send(req).is_err() {
             eprintln!("[translate] queue full, dropping request");
+            emit_done(app, utterance_id);
         }
     }
+}
+
+/// Ends an utterance's translation without adding text to it, so the overlay
+/// stops waiting (and shows the original if nothing arrived at all)
+fn emit_done(app: &AppHandle, utterance_id: String) {
+    let _ = app.emit(
+        EV_TRANSLATION,
+        TranslationEvent {
+            utterance_id,
+            delta: String::new(),
+            done: true,
+        },
+    );
 }
 
 /// The configured model or, if none is, the first one Ollama has installed
@@ -68,6 +83,7 @@ pub fn spawn(app: AppHandle) -> TranslationQueue {
                     );
                     warned = true;
                 }
+                emit_done(&app, req.utterance_id);
                 continue;
             };
 
@@ -105,6 +121,7 @@ pub fn spawn(app: AppHandle) -> TranslationQueue {
                     }
                 }
                 Err(e) => {
+                    emit_done(&app, req.utterance_id);
                     // Notify connection problems only once; transcription keeps running
                     if !warned {
                         emit_pipeline_error(&app, e);

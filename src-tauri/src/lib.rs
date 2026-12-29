@@ -20,6 +20,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::set_click_through,
             commands::set_overlay_content_size,
+            commands::reset_overlay_position,
             commands::show_settings,
             commands::start_capture,
             commands::stop_capture,
@@ -29,6 +30,7 @@ pub fn run() {
             commands::check_ollama,
             commands::check_permissions,
             commands::request_microphone_permission,
+            commands::request_system_audio_permission,
             commands::request_screen_recording_permission,
             commands::list_whisper_models,
             commands::download_whisper_model,

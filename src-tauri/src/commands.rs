@@ -1,13 +1,13 @@
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::config::{AutoExport, Config};
-use crate::events::EV_CAPTURE_STATE;
+use crate::events::{EV_CAPTURE_STATE, EV_CONFIG_CHANGED};
 use crate::history::{self, HistoryEntry, SessionInfo};
 use crate::pipeline::PipelineParams;
 use crate::state::AppState;
 use crate::stt::models;
 use crate::translate::ollama;
-use crate::{config, pipeline, stt, translate};
+use crate::{audio, config, pipeline, stt, translate};
 
 #[tauri::command]
 pub fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
@@ -31,6 +31,12 @@ pub fn set_click_through(app: AppHandle, enabled: bool) -> Result<(), String> {
 #[tauri::command]
 pub fn set_overlay_content_size(app: AppHandle, width: f64, height: f64) -> Result<(), String> {
     crate::overlay::resize_to_content(&app, width, height)
+}
+
+/// Brings the overlay back to the bottom center of the primary display
+#[tauri::command]
+pub fn reset_overlay_position(app: AppHandle) -> Result<(), String> {
+    crate::overlay::reset_position(&app)
 }
 
 #[tauri::command]
@@ -62,6 +68,7 @@ pub async fn set_config(app: AppHandle, config: Config) -> Result<(), String> {
             let mut current = state.config.lock().unwrap();
             std::mem::replace(&mut *current, config.clone())
         };
+        let _ = app.emit(EV_CONFIG_CHANGED, config.clone());
         config::save(&app, &config)?;
 
         if was_capturing && previous.capture_settings() != config.capture_settings() {
@@ -89,6 +96,8 @@ pub async fn check_ollama() -> bool {
 pub struct PermissionStatus {
     pub microphone: bool,
     pub screen_recording: bool,
+    /// Whether this macOS can only capture system audio via Screen Recording
+    pub needs_screen_recording: bool,
 }
 
 #[tauri::command]
@@ -96,12 +105,28 @@ pub async fn check_permissions() -> PermissionStatus {
     PermissionStatus {
         microphone: tauri_plugin_macos_permissions::check_microphone_permission().await,
         screen_recording: tauri_plugin_macos_permissions::check_screen_recording_permission().await,
+        needs_screen_recording: !audio::system_catap::is_supported(),
     }
 }
 
 #[tauri::command]
 pub async fn request_microphone_permission() -> Result<(), String> {
     tauri_plugin_macos_permissions::request_microphone_permission().await
+}
+
+/// Makes macOS ask for System Audio Recording. There is no API to request it;
+/// starting a process tap is what brings up the prompt.
+#[tauri::command]
+pub async fn request_system_audio_permission() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (producer, _consumer) = rtrb::RingBuffer::<f32>::new(1);
+        let (_stop_tx, stop_rx) = std::sync::mpsc::channel();
+        audio::system_catap::start(producer, stop_rx)?;
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

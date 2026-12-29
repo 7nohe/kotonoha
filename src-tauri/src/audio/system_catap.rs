@@ -3,13 +3,31 @@
 //! permission instead of "Screen Recording".
 //! On failure, the caller (pipeline) falls back to SCK.
 
-use std::sync::mpsc;
+use std::sync::{mpsc, LazyLock};
 
 use cidre::core_audio::aggregate_device_keys as agg_keys;
 use cidre::core_audio::{
     device_start, AggregateDevice, Device, DeviceIoProcId, System, TapDesc,
 };
 use cidre::{cat, cf, ns, os};
+
+/// Whether this macOS offers process taps (14.4+)
+pub fn is_supported() -> bool {
+    static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
+        std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .is_ok_and(|out| version_has_taps(&String::from_utf8_lossy(&out.stdout)))
+    });
+    *SUPPORTED
+}
+
+fn version_has_taps(version: &str) -> bool {
+    let mut parts = version.trim().split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    (major, minor) >= (14, 4)
+}
 
 pub struct CatapCaptureInfo {
     pub sample_rate: u32,
@@ -136,4 +154,18 @@ pub fn start(
     info_rx
         .recv()
         .map_err(|_| "CATap キャプチャスレッドが応答しません".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::version_has_taps;
+
+    #[test]
+    fn taps_need_macos_14_4() {
+        assert!(!version_has_taps("13.7.8\n"));
+        assert!(!version_has_taps("14.3.1\n"));
+        assert!(version_has_taps("14.4\n"));
+        assert!(version_has_taps("26.0\n"));
+        assert!(!version_has_taps(""));
+    }
 }

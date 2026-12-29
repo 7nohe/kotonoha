@@ -51,7 +51,7 @@ system (CATap/SCK) ──┤
 | `audio/` | mic (cpal)、system (SCK)、system_catap (Core Audio taps)、リサンプラ |
 | `stt/` | whisper エンジンスレッド、VAD セグメンタ、モデルカタログ & ダウンロード |
 | `translate/` | Ollama クライアント (chat / ストリーミング / サマリ)、翻訳キュー |
-| `overlay.rs` | NSPanel 変換、ウィンドウレベル・collection behavior、配置、コンテンツ追従リサイズ (ウィンドウが pill に密着するため pill 外のクリックは下のアプリに届く) |
+| `overlay.rs` | NSPanel 変換、ウィンドウレベル・collection behavior、配置、コンテンツ追従リサイズ (ウィンドウが字幕バーに密着するため、バーの外のクリックは下のアプリに届く) |
 | `history.rs` | セッション発話履歴の蓄積、JSONL への逐次永続化 (`app_data_dir/sessions/`)、保存済みセッションの一覧・書き出し、Markdown エクスポート |
 
 ## 開発時のコード署名
@@ -67,6 +67,7 @@ export APPLE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)"
 ## ハマりどころメモ(該当箇所を触る前に読むこと)
 
 - **オーバーレイウィンドウ**: `tauri.conf.json` で `alwaysOnTop` / `visibleOnAllWorkspaces` を**設定しないこと** — Tauri が setup 後に collectionBehavior を上書きし、フルスクリーンアプリの上に表示するための `fullScreenAuxiliary` が消えます。パネル設定は `src-tauri/src/overlay.rs` に集約。ウィンドウ配置は必ず論理座標で行うこと(スケールの異なるマルチディスプレイで物理ピクセルを混ぜると画面外に飛びます)
+- **字幕バーの大きさ**: バーは幅 680px・行数固定です。ウィンドウのリサイズは `set_size` と `set_position` の 2 段階なので、文字に合わせて伸び縮みさせると途中結果のたびに揺れます。CSS の `backdrop-filter` は背後のアプリに届かないため、読みやすさは背景の濃さだけで確保します (`src/windows/overlay/overlay.css`)
 - **whisper.cpp の VAD**: `WhisperVadContext` は呼び出しごとに処理時間が線形に伸びるため、セグメンタ内で定期的に再生成しています (`stt/segmenter.rs`)
 - **終了パス**: プロセス終了前に whisper スレッドを join すること — ggml の Metal コンテキストが生きたまま落とすと static デストラクタで abort します (`commands::shutdown`)
 - **Swift rpath**: screencapturekit crate は Swift ブリッジを含むため、バイナリに `/usr/lib/swift` への rpath が必要 (`build.rs`)

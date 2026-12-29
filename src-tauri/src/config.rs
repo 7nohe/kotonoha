@@ -28,6 +28,14 @@ pub struct Config {
     pub mic_enabled: bool,
     pub system_enabled: bool,
     pub auto_export: AutoExport,
+    /// Caption text size in percent
+    pub text_size: u32,
+    /// Opacity of the caption bar's background in percent
+    pub bar_opacity: u32,
+    /// Show the English transcript above its translation
+    pub show_original: bool,
+    /// Shrink the caption bar to one line while nobody is speaking
+    pub shrink_when_idle: bool,
 }
 
 impl Default for Config {
@@ -38,6 +46,10 @@ impl Default for Config {
             mic_enabled: true,
             system_enabled: true,
             auto_export: AutoExport::Off,
+            text_size: 100,
+            bar_opacity: 90,
+            show_original: true,
+            shrink_when_idle: true,
         }
     }
 }
