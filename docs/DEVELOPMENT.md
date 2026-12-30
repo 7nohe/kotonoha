@@ -82,7 +82,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Review the draft on the Releases page and publish it.
+Wait for the workflow to finish before publishing: with notarization secrets set, its last step notarizes the `.dmg` itself and replaces the draft's asset. Then review the draft on the Releases page and publish it.
 
 Without secrets the artifact is ad-hoc signed. For signed & notarized builds, set these repository secrets:
 
