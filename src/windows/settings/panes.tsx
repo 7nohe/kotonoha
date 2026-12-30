@@ -87,7 +87,7 @@ export function CaptionPane({ config, update }: PaneProps) {
           onChange={(barOpacity) => update({ barOpacity })}
         />
       </Group>
-      <Group>
+      <Group note="途中の字幕を切ると、話し終わるごとに出るようになり、Mac の負担が減ります。">
         <SwitchRow
           label="英語の原文も出す"
           checked={config.showOriginal}
@@ -97,6 +97,11 @@ export function CaptionPane({ config, update }: PaneProps) {
           label="静かなときは 1 行に縮める"
           checked={config.shrinkWhenIdle}
           onChange={(shrinkWhenIdle) => update({ shrinkWhenIdle })}
+        />
+        <SwitchRow
+          label="話している途中も字幕を出す"
+          checked={config.livePartials}
+          onChange={(livePartials) => update({ livePartials })}
         />
         <Row label="置く場所">
           <button className="action" onClick={() => void resetOverlayPosition()}>

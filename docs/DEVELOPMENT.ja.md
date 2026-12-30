@@ -30,7 +30,7 @@ system (CATap/SCK) ──┤
                      ▼
         パイプライン worker スレッド (ソースごと)
         ダウンミックス → 16kHz リサンプル (rubato) → Silero VAD セグメンタ
-        (発話中 ~1.5s ごとに PARTIAL、無音 600ms か 12s 上限で FINAL。
+        (発話中 1.5〜6s ごとに PARTIAL (推論が遅いほど間を空ける)、無音 600ms か 12s 上限で FINAL。
          上限のときは末尾 4s の最も静かな所で切り、残りは次の発話へ)
                      ▼
         whisper スレッド ×1 (Metal、推論を直列化、
@@ -70,6 +70,9 @@ export APPLE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)"
 - **字幕バーの大きさ**: バーは幅 680px・行数固定です。ウィンドウのリサイズは `set_size` と `set_position` の 2 段階なので、文字に合わせて伸び縮みさせると途中結果のたびに揺れます。CSS の `backdrop-filter` は背後のアプリに届かないため、読みやすさは背景の濃さだけで確保します (`src/windows/overlay/overlay.css`)
 - **whisper.cpp の VAD**: `WhisperVadContext` は呼び出しごとに処理時間が線形に伸びるため、セグメンタ内で定期的に再生成しています (`stt/segmenter.rs`)
 - **終了パス**: プロセス終了前に whisper スレッドを join すること — ggml の Metal コンテキストが生きたまま落とすと static デストラクタで abort します (`commands::shutdown`)
+- **モデルの解放**: キャプチャを止めて 60 秒後に whisper のモデルを捨て、Ollama のモデルも降ろします (`commands::unload_later`)。開始・停止・解放は `AppState::capture_lock` で必ず 1 つずつ行うこと
+- **Ollama の `num_ctx`**: 翻訳は先読みと本番で同じ値を渡すこと。違うと Ollama がモデルを読み直します。指定しないと、メモリの多い Mac では文脈の分だけで数 GB を確保することがあります (`translate/ollama.rs`)
+- **設定ウィンドウ**: 開いている間だけ存在します (`"create": false`)。隠したまま残すと WebKit のプロセスが 1 つ常駐します (`commands::show_settings`)
 - **Swift rpath**: screencapturekit crate は Swift ブリッジを含むため、バイナリに `/usr/lib/swift` への rpath が必要 (`build.rs`)
 - **dev プロファイル**: whisper / DSP 系ネイティブクレートは dev でも `opt-level = 3` — デバッグ最適化ではリアルタイム音声処理に間に合いません (`Cargo.toml` の profile overrides)
 - **CATap と SCK**: Core Audio tap バックエンドは画面収録権限(と macOS 15 の定期再確認)を完全に回避できますが、tap 作成に失敗すると ScreenCaptureKit に静かにフォールバックします。どちらが使われたかは `[audio] system backend: ...` ログで確認

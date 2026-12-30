@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,11 +28,22 @@ pub struct TranscribeJob {
     pub translate: bool,
 }
 
+/// Partials are re-transcriptions of an utterance from its beginning, so they
+/// make up most of the inference work. Leave this many times the duration of the
+/// last one between two of them, so a slow (or busy) Mac gets fewer partials
+/// instead of a GPU that never rests.
+const PARTIAL_REST: usize = 4;
+/// Bounds of the time between two partials of an utterance
+const PARTIAL_MIN: usize = TARGET_SAMPLE_RATE as usize * 3 / 2; // 1.5s
+const PARTIAL_MAX: usize = TARGET_SAMPLE_RATE as usize * 6; // 6s
+
 #[derive(Clone)]
 pub struct SttEngine {
     job_tx: Sender<TranscribeJob>,
     /// Jobs submitted but not finished yet
     pending: Arc<AtomicUsize>,
+    /// Smoothed duration of a partial's inference
+    partial_ms: Arc<AtomicU32>,
 }
 
 impl SttEngine {
@@ -46,6 +57,11 @@ impl SttEngine {
 
     pub fn has_backlog(&self) -> bool {
         !self.job_tx.is_empty()
+    }
+
+    /// How much new audio (in samples) the next partial should wait for
+    pub fn partial_interval(&self) -> usize {
+        partial_interval(self.partial_ms.load(Ordering::Relaxed))
     }
 
     /// Blocks until every submitted job is done, or the timeout passes
@@ -69,13 +85,27 @@ pub fn spawn(
     let (job_tx, job_rx) = crossbeam_channel::unbounded::<TranscribeJob>();
     let pending = Arc::new(AtomicUsize::new(0));
     let done = pending.clone();
+    let partial_ms = Arc::new(AtomicU32::new(0));
+    let measured = partial_ms.clone();
 
     let handle = std::thread::Builder::new()
         .name("whisper".into())
-        .spawn(move || run(app, model_path, job_rx, translation, done))
+        .spawn(move || run(app, model_path, job_rx, translation, done, measured))
         .expect("failed to spawn whisper thread");
 
-    (SttEngine { job_tx, pending }, handle)
+    (
+        SttEngine {
+            job_tx,
+            pending,
+            partial_ms,
+        },
+        handle,
+    )
+}
+
+fn partial_interval(partial_ms: u32) -> usize {
+    let rest = partial_ms as usize * PARTIAL_REST * TARGET_SAMPLE_RATE as usize / 1000;
+    rest.clamp(PARTIAL_MIN, PARTIAL_MAX)
 }
 
 fn run(
@@ -84,6 +114,7 @@ fn run(
     job_rx: Receiver<TranscribeJob>,
     translation: TranslationQueue,
     done: Arc<AtomicUsize>,
+    partial_ms: Arc<AtomicU32>,
 ) {
     let mut ctx_params = WhisperContextParameters::default();
     ctx_params.flash_attn(true);
@@ -155,7 +186,11 @@ fn run(
                 retract_if_final(&app, &job.utterance_id, job.source, is_final);
                 continue;
             }
-            let elapsed_ms = started.elapsed().as_millis();
+            let elapsed_ms = started.elapsed().as_millis() as u32;
+            if !is_final {
+                let smoothed = (partial_ms.load(Ordering::Relaxed) + elapsed_ms) / 2;
+                partial_ms.store(smoothed, Ordering::Relaxed);
+            }
 
             let mut text = String::new();
             for segment in state.as_iter() {
@@ -273,7 +308,7 @@ fn coalesce(jobs: Vec<TranscribeJob>) -> Vec<TranscribeJob> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_repetitive;
+    use super::{is_repetitive, partial_interval, PARTIAL_MAX, PARTIAL_MIN};
 
     #[test]
     fn repetition_loops_are_dropped() {
@@ -285,6 +320,14 @@ mod tests {
             "I just, I just I just I just... I just... I just... I just..."
         ));
         assert!(is_repetitive("そうですねそうですねそうですねそうですねそうですね"));
+    }
+
+    #[test]
+    fn slow_inference_spaces_partials_out() {
+        assert_eq!(partial_interval(0), PARTIAL_MIN);
+        assert_eq!(partial_interval(150), PARTIAL_MIN);
+        assert_eq!(partial_interval(800), 16_000 * 32 / 10); // 0.8s → every 3.2s
+        assert_eq!(partial_interval(5_000), PARTIAL_MAX);
     }
 
     #[test]

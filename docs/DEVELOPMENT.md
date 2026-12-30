@@ -30,7 +30,7 @@ system (CATap/SCK) ──┤
                      ▼
         pipeline worker thread (per source)
         downmix → 16kHz resample (rubato) → Silero VAD segmenter
-        (~1.5s PARTIAL jobs while speaking; FINAL on 600ms silence or 12s cap;
+        (PARTIAL jobs every 1.5-6s while speaking, further apart when inference is slow; FINAL on 600ms silence or 12s cap;
          the cap cuts at the quietest point of the last 4s and carries the rest over)
                      ▼
         single whisper thread (Metal, serialized inference,
@@ -70,6 +70,9 @@ Permissions then persist across rebuilds.
 - **Caption bar size**: the bar has a fixed 680px width and fixed line counts. The window is resized in two steps (`set_size`, then `set_position`), so a bar that grew and shrank with the text would jitter on every partial. CSS `backdrop-filter` cannot reach the apps behind the window either, so the background opacity alone carries the contrast (`src/windows/overlay/overlay.css`).
 - **whisper.cpp VAD**: `WhisperVadContext` slows down linearly with each call, so the segmenter recreates it periodically (`stt/segmenter.rs`).
 - **Quit path**: the whisper thread must be joined before process exit — tearing down while the ggml Metal context is alive aborts in static destructors (`commands::shutdown`).
+- **Unloading models**: 60 seconds after capture stops, the whisper model is dropped and Ollama is told to unload its model (`commands::unload_later`). Start, stop and unload must never overlap; `AppState::capture_lock` sees to that.
+- **Ollama `num_ctx`**: the preload and the translations must pass the same value, or Ollama reloads the model. Without one it reserves its default context, which on Macs with a lot of memory can take several GB (`translate/ollama.rs`).
+- **Settings window**: it exists only while open (`"create": false`). Keeping it hidden would keep a WebKit process resident (`commands::show_settings`).
 - **Swift rpath**: the screencapturekit crate embeds a Swift bridge; the binary needs an rpath to `/usr/lib/swift` (`build.rs`).
 - **Dev profile**: native whisper/DSP crates are compiled with `opt-level = 3` even in dev — debug-level optimization is too slow for realtime audio (`Cargo.toml` profile overrides).
 - **CATap vs SCK**: the Core Audio tap backend avoids the Screen Recording permission entirely (and macOS 15's periodic re-confirmation), but silently falls back to ScreenCaptureKit when tap creation fails. Which backend is active is logged as `[audio] system backend: ...`.

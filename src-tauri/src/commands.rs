@@ -39,11 +39,23 @@ pub fn reset_overlay_position(app: AppHandle) -> Result<(), String> {
     crate::overlay::reset_position(&app)
 }
 
+/// Opens the settings window. It exists only while open (`"create": false` in
+/// tauri.conf.json): a hidden one would keep a whole web process in memory.
 #[tauri::command]
 pub fn show_settings(app: AppHandle) -> Result<(), String> {
-    let window = app
-        .get_webview_window("settings")
-        .ok_or("settings window not found")?;
+    let window = match app.get_webview_window("settings") {
+        Some(window) => window,
+        None => {
+            let windows = &app.config().app.windows;
+            let config = windows
+                .iter()
+                .find(|w| w.label == "settings")
+                .ok_or("settings window not configured")?;
+            tauri::WebviewWindowBuilder::from_config(&app, config)
+                .and_then(|builder| builder.build())
+                .map_err(|e| e.to_string())?
+        }
+    };
     window.show().map_err(|e| e.to_string())?;
     window.set_focus().map_err(|e| e.to_string())
 }
@@ -52,6 +64,10 @@ pub fn show_settings(app: AppHandle) -> Result<(), String> {
 pub fn get_config(app: AppHandle) -> Config {
     app.state::<AppState>().config.lock().unwrap().clone()
 }
+
+/// How long the models stay loaded after capture stops. Long enough to pause and
+/// resume without a reload, short enough to give the memory back after a meeting.
+const UNLOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long an auto-export waits for the last utterance to be transcribed
 const EXPORT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -70,6 +86,13 @@ pub async fn set_config(app: AppHandle, config: Config) -> Result<(), String> {
         };
         let _ = app.emit(EV_CONFIG_CHANGED, config.clone());
         config::save(&app, &config)?;
+
+        // (No model set means automatic: that keeps using the one already loaded)
+        let other_model =
+            config.ollama_model.is_some() && config.ollama_model != previous.ollama_model;
+        if config.direction != previous.direction || other_model {
+            translate::queue::unload(&previous);
+        }
 
         if was_capturing && previous.capture_settings() != config.capture_settings() {
             stop_capture_impl(&app)?;
@@ -266,6 +289,10 @@ pub async fn stop_capture(app: AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())??;
     }
 
+    if was_capturing {
+        unload_later(&app);
+    }
+
     // Auto-export runs only on a real user-initiated stop with something to
     // export, never on the stop/start cycle set_config performs
     let auto_export = app.state::<AppState>().config.lock().unwrap().auto_export;
@@ -289,8 +316,43 @@ pub async fn stop_capture(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Frees the whisper model (and Ollama's, if we used it) unless capture has been
+/// started again by then
+fn unload_later(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+
+    let app = app.clone();
+    let generation = app.state::<AppState>().capture_generation.load(Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("unload".into()).spawn(move || {
+        std::thread::sleep(UNLOAD_AFTER);
+        let state = app.state::<AppState>();
+        {
+            let _guard = state.capture_lock.lock().unwrap();
+            if state.capture_generation.load(Ordering::SeqCst) != generation || is_capturing(&app) {
+                return;
+            }
+            drop_engine(&state);
+        }
+        let config = state.config.lock().unwrap().clone();
+        translate::queue::unload(&config);
+    });
+}
+
+/// Ends the whisper thread and waits until its Metal context is gone
+fn drop_engine(state: &AppState) {
+    drop(state.stt_engine.lock().unwrap().take());
+    let handle = state.stt_thread.lock().unwrap().take();
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
 fn start_capture_impl(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
+    let _guard = state.capture_lock.lock().unwrap();
+    state
+        .capture_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (mic_enabled, system_enabled, language, translate) = {
         let config = state.config.lock().unwrap();
         (
@@ -354,6 +416,7 @@ fn start_capture_impl(app: &AppHandle) -> Result<(), String> {
 
 fn stop_capture_impl(app: &AppHandle) -> Result<(), String> {
     let state = app.state::<AppState>();
+    let _guard = state.capture_lock.lock().unwrap();
     drop(state.mic_pipeline.lock().unwrap().take());
     drop(state.system_pipeline.lock().unwrap().take());
     let _ = app.emit(EV_CAPTURE_STATE, false);
@@ -371,13 +434,10 @@ pub fn is_capturing(app: &AppHandle) -> bool {
 /// teardown while the ggml Metal context is alive aborts in static destructors.
 pub fn shutdown(app: &AppHandle) {
     let state = app.state::<AppState>();
+    let _guard = state.capture_lock.lock().unwrap();
     drop(state.mic_pipeline.lock().unwrap().take());
     drop(state.system_pipeline.lock().unwrap().take());
-    drop(state.stt_engine.lock().unwrap().take());
-    let handle = state.stt_thread.lock().unwrap().take();
-    if let Some(handle) = handle {
-        // Bounded by the in-flight inference plus the utterance that stopping
-        // the pipelines flushed (~a second each at most)
-        let _ = handle.join();
-    }
+    // Bounded by the in-flight inference plus the utterance that stopping the
+    // pipelines flushed (~a second each at most)
+    drop_engine(&state);
 }

@@ -57,16 +57,14 @@ pub fn run() {
 
             // On first launch (no model downloaded yet), open onboarding in the settings window
             if !stt::models::is_ready(app.handle()) {
-                if let Some(settings) = app.get_webview_window("settings") {
-                    let _ = settings.show();
-                    let _ = settings.set_focus();
-                }
+                let _ = commands::show_settings(app.handle().clone());
             }
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the settings window hides it instead of destroying it (reopened from the tray)
-            if window.label() == "settings" {
+            // Closing the settings window frees it (the tray opens a new one). During
+            // onboarding it only hides, or reopening it would lose the running download
+            if window.label() == "settings" && !stt::models::is_ready(window.app_handle()) {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();

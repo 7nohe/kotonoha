@@ -6,8 +6,17 @@ use serde_json::json;
 
 const BASE_URL: &str = "http://localhost:11434";
 
-/// How long Ollama keeps the model in memory after a request
+/// How long Ollama keeps the model in memory after a translation. Long, because
+/// a quiet stretch in a meeting must not cause a cold start; `unload` ends it.
 const KEEP_ALIVE: &str = "30m";
+/// Same after a summary request, which usually is the last thing a meeting needs
+const SUMMARY_KEEP_ALIVE: &str = "1m";
+
+/// Context window for translations: one utterance and the prompt take a few
+/// hundred tokens. Without this Ollama reserves its default, which is 4k on
+/// small machines and up to 256k on large ones. Must be the same for `preload`,
+/// since Ollama reloads the model when it changes.
+const TRANSLATE_NUM_CTX: u32 = 2048;
 
 /// Shared HTTP client (connection pool reused across all requests)
 pub static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
@@ -82,25 +91,21 @@ pub async fn list_models() -> Result<Vec<String>, String> {
     Ok(tags.models.into_iter().map(|m| m.name).collect())
 }
 
-/// POSTs a system+user chat request to Ollama and returns the raw response
+/// POSTs a system+user chat request to Ollama and returns the raw response.
+/// `settings`: the request's other fields (stream, keep_alive, options, ...)
 async fn chat_request(
     model: &str,
     system: &str,
     user: &str,
-    stream: bool,
-    options: serde_json::Value,
+    settings: serde_json::Value,
     timeout: Option<std::time::Duration>,
 ) -> Result<reqwest::Response, String> {
-    let body = json!({
-        "model": model,
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user },
-        ],
-        "stream": stream,
-        "keep_alive": KEEP_ALIVE,
-        "options": options,
-    });
+    let mut body = settings;
+    body["model"] = json!(model);
+    body["messages"] = json!([
+        { "role": "system", "content": system },
+        { "role": "user", "content": user },
+    ]);
 
     let mut req = HTTP.post(format!("{BASE_URL}/api/chat")).json(&body);
     if let Some(t) = timeout {
@@ -147,8 +152,11 @@ async fn summarize_once(model: &str, system: &str, user: &str) -> Result<String,
         model,
         system,
         user,
-        false,
-        json!({ "temperature": 0.3, "num_ctx": SUMMARY_NUM_CTX }),
+        json!({
+            "stream": false,
+            "keep_alive": SUMMARY_KEEP_ALIVE,
+            "options": { "temperature": 0.3, "num_ctx": SUMMARY_NUM_CTX },
+        }),
         Some(std::time::Duration::from_secs(300)),
     )
     .await?;
@@ -219,12 +227,27 @@ pub async fn summarize(model: &str, transcript: &str) -> Result<String, String> 
 /// just that), so the first caption does not wait for a cold start.
 pub async fn preload(model: &str) -> Result<(), String> {
     HTTP.post(format!("{BASE_URL}/api/chat"))
-        .json(&json!({ "model": model, "messages": [], "keep_alive": KEEP_ALIVE }))
+        .json(&json!({
+            "model": model,
+            "messages": [],
+            "keep_alive": KEEP_ALIVE,
+            "options": { "num_ctx": TRANSLATE_NUM_CTX },
+        }))
         .send()
         .await
         .and_then(|res| res.error_for_status())
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Lets Ollama free the model's memory as soon as nothing is using it
+pub async fn unload(model: &str) {
+    let _ = HTTP
+        .post(format!("{BASE_URL}/api/chat"))
+        .json(&json!({ "model": model, "messages": [], "keep_alive": 0 }))
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await;
 }
 
 /// Splits a byte stream into complete lines. Works on bytes because a network
@@ -250,7 +273,15 @@ pub async fn translate_stream(
     text: &str,
     mut on_delta: impl FnMut(String, bool),
 ) -> Result<(), String> {
-    let res = chat_request(model, SYSTEM_PROMPT, text, true, json!({ "temperature": 0.0 }), None).await?;
+    let settings = json!({
+        "stream": true,
+        "keep_alive": KEEP_ALIVE,
+        // Reasoning models think by default, which only delays a live caption.
+        // Models that cannot think ignore this.
+        "think": false,
+        "options": { "temperature": 0.0, "num_ctx": TRANSLATE_NUM_CTX },
+    });
+    let res = chat_request(model, SYSTEM_PROMPT, text, settings, None).await?;
 
     let mut stream = res.bytes_stream();
     let mut lines = LineBuffer::default();

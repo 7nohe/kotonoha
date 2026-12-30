@@ -2,15 +2,20 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::audio::{downmix_to_mono, mic, resample::MonoResampler, system, system_catap};
 use crate::events::{emit_pipeline_error, SourceKind};
+use crate::state::AppState;
 use crate::stt::engine::{JobKind, SttEngine, TranscribeJob};
 use crate::stt::segmenter::{Segmenter, SegmenterOutput};
 
 /// Ring buffer capacity (about 5 seconds of 48kHz stereo)
 const RING_CAPACITY: usize = 48_000 * 2 * 5;
+
+/// How long the worker sleeps when the ring buffer is empty. Every wake-up costs
+/// energy, and VAD only looks at the audio every 300ms anyway.
+const IDLE_POLL: Duration = Duration::from_millis(30);
 
 static UTTERANCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -154,7 +159,7 @@ fn start_with(
                     }
                 }
                 if raw.is_empty() {
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(IDLE_POLL);
                     continue;
                 }
 
@@ -176,7 +181,9 @@ fn start_with(
                     continue;
                 }
 
-                if let Some(output) = segmenter.push(&resampled) {
+                let live = app.state::<AppState>().config.lock().unwrap().live_partials;
+                let partial_every = live.then(|| engine.partial_interval());
+                if let Some(output) = segmenter.push(&resampled, partial_every) {
                     submit(output);
                 }
             }

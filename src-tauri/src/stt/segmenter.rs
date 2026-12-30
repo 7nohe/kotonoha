@@ -10,8 +10,6 @@ const VAD_INTERVAL: usize = SR * 3 / 10; // 300ms
 const TAIL_WINDOW: usize = SR * 12 / 10; // 1.2s
 /// Treat the utterance as ended if the tail is silent for this long
 const SILENCE_END: usize = SR * 6 / 10; // 600ms
-/// How often to emit partials while speech continues
-const PARTIAL_EVERY: usize = SR * 3 / 2; // 1.5s
 /// Force-split length for an utterance
 const MAX_UTTERANCE: usize = SR * 12; // 12s
 /// Pre-roll kept while not in speech
@@ -60,7 +58,13 @@ impl Segmenter {
         })
     }
 
-    pub fn push(&mut self, samples: &[f32]) -> Option<SegmenterOutput> {
+    /// `partial_every`: how much new audio a partial takes (None: no partials)
+    pub fn push(
+        &mut self,
+        samples: &[f32],
+        partial_every: Option<usize>,
+    ) -> Option<SegmenterOutput> {
+        self.state.partial_every = partial_every;
         self.state.buffer.extend_from_slice(samples);
         self.samples_since_vad += samples.len();
         self.silent_since_vad &= is_digital_silence(samples);
@@ -104,6 +108,7 @@ struct UtteranceState {
     buffer: Vec<f32>,
     in_speech: bool,
     last_partial_at: usize,
+    partial_every: Option<usize>,
 }
 
 impl UtteranceState {
@@ -112,6 +117,7 @@ impl UtteranceState {
             buffer: Vec::with_capacity(MAX_UTTERANCE + SR),
             in_speech: false,
             last_partial_at: 0,
+            partial_every: None,
         }
     }
 
@@ -142,7 +148,10 @@ impl UtteranceState {
             return Some(SegmenterOutput::Final(self.take_buffer(rest)));
         }
 
-        if self.buffer.len() - self.last_partial_at >= PARTIAL_EVERY {
+        let due = self
+            .partial_every
+            .is_some_and(|every| self.buffer.len() - self.last_partial_at >= every);
+        if due {
             self.last_partial_at = self.buffer.len();
             return Some(SegmenterOutput::Partial(self.buffer.clone()));
         }
@@ -185,7 +194,9 @@ fn quietest_split(buffer: &[f32]) -> usize {
 
 fn create_vad(model_path: &str) -> Result<WhisperVadContext, String> {
     let mut ctx_params = WhisperVadContextParams::new();
-    ctx_params.set_n_threads(2);
+    // The model is too small to gain from a second thread: it takes as long and
+    // twice the CPU time
+    ctx_params.set_n_threads(1);
     WhisperVadContext::new(model_path, ctx_params)
         .map_err(|e| format!("VAD モデルの読み込みに失敗 ({model_path}): {e}"))
 }
@@ -270,6 +281,20 @@ mod tests {
         assert!(breath.contains(&finals[0].len()));
         assert_eq!(finals[0].len() + s.buffer.len(), ticks * TICK);
         assert!(s.in_speech, "the rest continues as the next utterance");
+    }
+
+    #[test]
+    fn partials_follow_the_requested_interval() {
+        let partials = |every: Option<usize>| {
+            let mut s = UtteranceState::new();
+            s.partial_every = every;
+            (0..30) // 9s of speech
+                .filter(|_| matches!(tick(&mut s, 0.5, true, true), Some(SegmenterOutput::Partial(_))))
+                .count()
+        };
+        assert_eq!(partials(Some(SR * 3 / 2)), 6);
+        assert_eq!(partials(Some(SR * 3)), 3);
+        assert_eq!(partials(None), 0);
     }
 
     #[test]

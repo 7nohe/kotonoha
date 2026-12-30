@@ -46,6 +46,8 @@ export interface Config {
   showOriginal: boolean;
   /** Shrink to one line while nobody is speaking */
   shrinkWhenIdle: boolean;
+  /** Show captions while an utterance is still being spoken */
+  livePartials: boolean;
 }
 
 export interface SessionInfo {

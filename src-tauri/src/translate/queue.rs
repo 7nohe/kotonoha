@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 
+use crate::config::{Config, Direction};
 use crate::events::{emit_pipeline_error, TranslationEvent, EV_TRANSLATION};
 use crate::state::AppState;
 
@@ -65,6 +66,17 @@ pub fn preload(app: AppHandle) {
             }
         }
     });
+}
+
+/// Undoes `preload` once translation with this configuration is over. Only for the mode that translates, so a
+/// model somebody uses in another app is left alone otherwise.
+pub fn unload(config: &Config) {
+    if config.direction != Direction::EnJa {
+        return;
+    }
+    if let Some(model) = config.ollama_model.clone() {
+        tauri::async_runtime::spawn(async move { super::ollama::unload(&model).await });
+    }
 }
 
 /// Spawns the Ollama translation worker (on tauri's tokio runtime).

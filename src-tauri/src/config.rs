@@ -36,6 +36,9 @@ pub struct Config {
     pub show_original: bool,
     /// Shrink the caption bar to one line while nobody is speaking
     pub shrink_when_idle: bool,
+    /// Show captions while an utterance is still being spoken. Turning it off
+    /// leaves one inference per utterance.
+    pub live_partials: bool,
 }
 
 impl Default for Config {
@@ -50,6 +53,7 @@ impl Default for Config {
             bar_opacity: 90,
             show_original: true,
             shrink_when_idle: true,
+            live_partials: true,
         }
     }
 }
