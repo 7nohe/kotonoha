@@ -69,45 +69,54 @@ jobs:
             echo "exported APPLE_API_KEY_PATH"
           fi
 
-      - name: Build and create draft release
+      # No tagName: build only. The draft release is created last, so a dmg that
+      # fails notarization never reaches it.
+      - name: Build
         id: tauri
         uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "kotonoha ${{ github.ref_name }}"
-          releaseBody: |
+          args: --bundles dmg
+
+      - name: Locate dmg
+        env:
+          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
+        run: |
+          dmg="$(jq -r '[.[] | select(endswith(".dmg"))] | if length == 1 then .[0] else error("expected exactly one dmg") end' <<< "$ARTIFACT_PATHS")"
+          echo "DMG_PATH=$dmg" >> "$GITHUB_ENV"
+
+      # tauri-bundler notarizes and staples the .app, but only signs the .dmg around it.
+      - name: Notarize dmg
+        if: ${{ env.APPLE_CERTIFICATE != '' }}
+        run: |
+          # Same order as tauri-bundler: a complete Apple ID set first, then the API key.
+          if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+            auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+          elif [ -n "${APPLE_API_KEY_PATH:-}" ] && [ -n "${APPLE_API_KEY:-}" ] && [ -n "${APPLE_API_ISSUER:-}" ]; then
+            auth=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          else
+            echo "::warning::No complete set of notarization secrets; the dmg is signed but not notarized."
+            exit 0
+          fi
+          xcrun notarytool submit "$DMG_PATH" "${auth[@]}" --wait --timeout 30m
+          # Both fail unless Apple accepted the submission.
+          xcrun stapler staple "$DMG_PATH"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_NOTES: |
             Fully-local realtime transcription & translation overlay for macOS.
 
             **Requirements**: macOS 13.3+ (Apple Silicon). Ollama is optional (needed for translation/summaries).
 
             ---
             _Built automatically from tag `${{ github.ref_name }}`._
-          releaseDraft: true
-          prerelease: false
-          args: --bundles dmg
-
-      # tauri-bundler notarizes and staples the .app, but only signs the .dmg around it.
-      # Notarize and staple the .dmg too, then replace the asset on the draft release.
-      - name: Notarize dmg and replace the release asset
-        if: ${{ env.APPLE_CERTIFICATE != '' && (env.APPLE_API_KEY_PATH != '' || env.APPLE_ID != '') }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ARTIFACT_PATHS: ${{ steps.tauri.outputs.artifactPaths }}
         run: |
-          set -euo pipefail
-          dmg="$(jq -r '[.[] | select(endswith(".dmg"))] | if length == 1 then .[0] else error("expected exactly one dmg") end' <<< "$ARTIFACT_PATHS")"
-
-          if [ -n "${APPLE_API_KEY_PATH:-}" ]; then
-            auth=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
+          # The release already exists when a finished run is re-run.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$DMG_PATH" --clobber --repo "$GITHUB_REPOSITORY"
           else
-            auth=(--apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID")
+            gh release create "$GITHUB_REF_NAME" "$DMG_PATH" --draft --verify-tag \
+              --title "kotonoha $GITHUB_REF_NAME" --notes "$RELEASE_NOTES" --repo "$GITHUB_REPOSITORY"
           fi
-          xcrun notarytool submit "$dmg" "${auth[@]}" --wait --timeout 30m
-
-          # Both fail unless Apple accepted the submission, so a bad dmg is never uploaded.
-          xcrun stapler staple "$dmg"
-          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
-
-          gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber --repo "$GITHUB_REPOSITORY"
