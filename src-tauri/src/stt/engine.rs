@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use tauri::{AppHandle, Emitter, Manager};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::events::{emit_pipeline_error, SourceKind, TranscriptEvent, EV_TRANSCRIPT};
@@ -156,53 +158,38 @@ fn run(
                 audio.resize(min_len, 0.0);
             }
 
-            let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-            params.set_language(Some(job.language));
-            params.set_n_threads(n_threads);
-            // No temperature fallback: on noisy input it retries the decode up to
-            // 6 times at rising temperatures, blowing realtime latency
-            params.set_temperature_inc(0.0);
-            params.set_no_context(true);
-            params.set_suppress_blank(true);
-            params.set_suppress_nst(true);
-            params.set_print_special(false);
-            params.set_print_progress(false);
-            params.set_print_realtime(false);
-            // Utterances are far shorter than whisper's 30s window. Without this it
-            // can seek past the last timestamp and encode the trailing silence as a
-            // second window: twice the latency, and silence is what it hallucinates on
-            params.set_single_segment(true);
-
-            // whisper always encodes a full 30s window (1500 frames, 50/s) no matter
-            // how short the input is; shrinking the encoder context to the actual
-            // audio length is the dominant speedup for short realtime segments.
-            let audio_ctx = (audio.len() / (TARGET_SAMPLE_RATE as usize / 50) + 64).min(1500);
-            params.set_audio_ctx(audio_ctx as i32);
-
             let is_final = job.kind == JobKind::Final;
             let started = Instant::now();
-            if let Err(e) = state.full(params, &audio) {
-                eprintln!("whisper inference failed: {e}");
-                retract_if_final(&app, &job.utterance_id, job.source, is_final);
-                continue;
+            let mut result = transcribe(
+                &mut state,
+                &audio,
+                job.language,
+                n_threads,
+                Decode::first(audio.len(), is_final),
+            );
+            // A loop would drop the whole utterance. Partials get another chance
+            // with more audio anyway, a final has only this one
+            if is_final
+                && audio.len() >= WIDE_MIN
+                && result.as_ref().is_ok_and(|t| is_repetitive(t))
+            {
+                eprintln!("[stt] final looped, decoding it again with the full window");
+                result = transcribe(&mut state, &audio, job.language, n_threads, Decode::FULL);
             }
+            let text = match result {
+                Ok(text) => text,
+                Err(e) => {
+                    eprintln!("whisper inference failed: {e}");
+                    retract_if_final(&app, &job.utterance_id, job.source, is_final);
+                    continue;
+                }
+            };
             let elapsed_ms = started.elapsed().as_millis() as u32;
             if !is_final {
                 let smoothed = (partial_ms.load(Ordering::Relaxed) + elapsed_ms) / 2;
                 partial_ms.store(smoothed, Ordering::Relaxed);
             }
 
-            let mut text = String::new();
-            for segment in state.as_iter() {
-                // Filter out hallucinations caused by silence or noise
-                if segment.no_speech_probability() > 0.6 {
-                    continue;
-                }
-                if let Ok(s) = segment.to_str() {
-                    text.push_str(s);
-                }
-            }
-            let text = text.trim().to_string();
             if text.is_empty() {
                 retract_if_final(&app, &job.utterance_id, job.source, is_final);
                 continue;
@@ -250,6 +237,90 @@ fn run(
         }
         done.fetch_sub(batch, Ordering::SeqCst);
     }
+}
+
+/// whisper's encoder produces 50 frames per second of audio
+const SAMPLES_PER_FRAME: usize = TARGET_SAMPLE_RATE as usize / 50;
+/// Encoder window of an uncut 30s input
+const FULL_WINDOW: usize = 1500;
+/// Room left after the audio when the encoder window is cut down to it
+const WINDOW_SLACK: usize = 64;
+/// Smallest window for a final of WIDE_MIN or longer. In a window cut close to
+/// 3-7s of speech whisper tends to loop or to spell the words out in fragments,
+/// and that is the length a forced split leaves for the end of a long sentence
+const FINAL_MIN_WINDOW: usize = 512;
+/// Shorter finals ("はい", a cough) keep the small window: they are most of the
+/// finals, and waiting for a bigger one would be felt
+const WIDE_MIN: usize = TARGET_SAMPLE_RATE as usize * 5 / 2; // 2.5s
+
+/// The settings that trade accuracy on short audio against speed
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Decode {
+    /// Encoder window in frames. whisper always encodes a full 30s window no matter
+    /// how short the input is; shrinking it to the actual audio length is the
+    /// dominant speedup for short realtime segments.
+    window: usize,
+    /// Take everything the first pass says as the result. Without it, whisper only
+    /// keeps the text up to its last timestamp and decodes the rest again, which
+    /// can take twice as long but does not keep made-up words after the end
+    single_segment: bool,
+}
+
+impl Decode {
+    /// Nothing cut: slow, only for a final that failed
+    const FULL: Self = Self {
+        window: FULL_WINDOW,
+        single_segment: false,
+    };
+
+    fn first(samples: usize, is_final: bool) -> Self {
+        let fitted = samples / SAMPLES_PER_FRAME + WINDOW_SLACK;
+        let floor = if is_final && samples >= WIDE_MIN {
+            FINAL_MIN_WINDOW
+        } else {
+            0
+        };
+        Self {
+            window: fitted.max(floor).min(FULL_WINDOW),
+            single_segment: !is_final,
+        }
+    }
+}
+
+fn transcribe(
+    state: &mut WhisperState,
+    audio: &[f32],
+    language: &str,
+    n_threads: i32,
+    decode: Decode,
+) -> Result<String, String> {
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some(language));
+    params.set_n_threads(n_threads);
+    // No temperature fallback: on noisy input it retries the decode up to
+    // 6 times at rising temperatures, blowing realtime latency
+    params.set_temperature_inc(0.0);
+    params.set_no_context(true);
+    params.set_suppress_blank(true);
+    params.set_suppress_nst(true);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_single_segment(decode.single_segment);
+    params.set_audio_ctx(decode.window as i32);
+    state.full(params, audio).map_err(|e| e.to_string())?;
+
+    let mut text = String::new();
+    for segment in state.as_iter() {
+        // Filter out hallucinations caused by silence or noise
+        if segment.no_speech_probability() > 0.6 {
+            continue;
+        }
+        if let Ok(s) = segment.to_str() {
+            text.push_str(s);
+        }
+    }
+    Ok(text.trim().to_string())
 }
 
 /// A final that yields no text still has to end its utterance: partials may
@@ -308,7 +379,8 @@ fn coalesce(jobs: Vec<TranscribeJob>) -> Vec<TranscribeJob> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_repetitive, partial_interval, PARTIAL_MAX, PARTIAL_MIN};
+    use super::*;
+    use crate::stt::segmenter::{Segmenter, SegmenterOutput};
 
     #[test]
     fn repetition_loops_are_dropped() {
@@ -335,5 +407,77 @@ mod tests {
         assert!(!is_repetitive("Let's review the quarterly roadmap. The activation rate improved."));
         assert!(!is_repetitive("来週の定例までにオンボーディングの改善案をまとめておきます。"));
         assert!(!is_repetitive("はい、はい。そうですね。")); // short → skipped
+    }
+
+    #[test]
+    fn only_longer_finals_get_the_wider_window() {
+        let window = |seconds: f32, is_final| {
+            Decode::first((seconds * TARGET_SAMPLE_RATE as f32) as usize, is_final).window
+        };
+        assert_eq!(window(1.7, true), 85 + WINDOW_SLACK);
+        assert_eq!(window(5.0, true), FINAL_MIN_WINDOW);
+        assert_eq!(window(5.0, false), 250 + WINDOW_SLACK);
+        assert_eq!(window(12.0, true), 600 + WINDOW_SLACK);
+        assert_eq!(window(60.0, true), FULL_WINDOW);
+    }
+
+    /// Cuts a recording into utterances the way the app does and prints what each
+    /// setting makes of every final, with the time it took:
+    ///
+    /// ```sh
+    /// afconvert -f WAVE -d LEI16@16000 -c 1 in.aiff out.wav
+    /// KOTONOHA_WAV=out.wav KOTONOHA_LANG=ja cargo test --release \
+    ///   --manifest-path src-tauri/Cargo.toml compare_decode -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "requires the downloaded models and a recording in KOTONOHA_WAV"]
+    fn compare_decode_settings_on_a_recording() {
+        let wav = std::fs::read(std::env::var("KOTONOHA_WAV").expect("KOTONOHA_WAV")).unwrap();
+        let language = std::env::var("KOTONOHA_LANG").unwrap_or_else(|_| "ja".into());
+        let models = std::path::PathBuf::from(std::env::var("HOME").unwrap())
+            .join("Library/Application Support/com.7nohe.kotonoha/models");
+        let model = |file: &str| models.join(file).to_str().unwrap().to_string();
+
+        let data = wav.windows(4).position(|w| w == b"data").expect("a WAV file") + 8;
+        let mut audio: Vec<f32> = wav[data..]
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+            .collect();
+        audio.resize(audio.len() + TARGET_SAMPLE_RATE as usize * 2, 0.0);
+
+        let mut segmenter = Segmenter::new(&model("ggml-silero-v5.1.2.bin")).unwrap();
+        let mut finals: Vec<Vec<f32>> = audio
+            .chunks(TARGET_SAMPLE_RATE as usize / 10)
+            .filter_map(|chunk| match segmenter.push(chunk, None) {
+                Some(SegmenterOutput::Final(utterance)) => Some(utterance),
+                _ => None,
+            })
+            .collect();
+        if let Some(SegmenterOutput::Final(utterance)) = segmenter.flush() {
+            finals.push(utterance);
+        }
+
+        let mut ctx_params = WhisperContextParameters::default();
+        ctx_params.flash_attn(true);
+        let ctx =
+            WhisperContext::new_with_params(&model("ggml-large-v3-turbo-q5_0.bin"), ctx_params)
+                .unwrap();
+        let mut state = ctx.create_state().unwrap();
+        for utterance in finals {
+            let fitted = utterance.len() / SAMPLES_PER_FRAME + WINDOW_SLACK;
+            println!("\n{:.1}s", utterance.len() as f32 / TARGET_SAMPLE_RATE as f32);
+            for window in [fitted, 512, 768, FULL_WINDOW] {
+                for single_segment in [true, false] {
+                    let decode = Decode {
+                        window: window.max(fitted).min(FULL_WINDOW),
+                        single_segment,
+                    };
+                    let started = Instant::now();
+                    let text = transcribe(&mut state, &utterance, &language, 4, decode).unwrap();
+                    let ms = started.elapsed().as_millis();
+                    println!("  {decode:?} {ms}ms: {text}");
+                }
+            }
+        }
     }
 }
