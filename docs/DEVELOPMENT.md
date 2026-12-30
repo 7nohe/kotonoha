@@ -87,7 +87,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Wait for the workflow to finish before publishing: with notarization secrets set, its last step notarizes the `.dmg` itself and replaces the draft's asset. Then review the draft on the Releases page and publish it.
+With notarization secrets set, both the app and the `.dmg` are notarized before the draft is created, so a failed notarization leaves no draft. Review the draft on the Releases page and publish it.
 
 Without secrets the artifact is ad-hoc signed. For signed & notarized builds, set these repository secrets:
 
