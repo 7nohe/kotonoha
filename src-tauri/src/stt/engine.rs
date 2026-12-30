@@ -165,19 +165,21 @@ fn run(
                 &audio,
                 job.language,
                 n_threads,
-                Decode::first(audio.len(), is_final),
+                encoder_window(audio.len(), is_final),
             );
             // A loop would drop the whole utterance. Partials get another chance
             // with more audio anyway, a final has only this one
             if is_final
                 && audio.len() >= WIDE_MIN
-                && result.as_ref().is_ok_and(|t| is_repetitive(t))
+                && result
+                    .as_ref()
+                    .is_ok_and(|t| is_repetitive(drop_repeats(t)))
             {
                 eprintln!("[stt] final looped, decoding it again with the full window");
-                result = transcribe(&mut state, &audio, job.language, n_threads, Decode::FULL);
+                result = transcribe(&mut state, &audio, job.language, n_threads, FULL_WINDOW);
             }
             let text = match result {
-                Ok(text) => text,
+                Ok(text) => drop_repeats(&text).to_string(),
                 Err(e) => {
                     eprintln!("whisper inference failed: {e}");
                     retract_if_final(&app, &job.utterance_id, job.source, is_final);
@@ -245,46 +247,30 @@ const SAMPLES_PER_FRAME: usize = TARGET_SAMPLE_RATE as usize / 50;
 const FULL_WINDOW: usize = 1500;
 /// Room left after the audio when the encoder window is cut down to it
 const WINDOW_SLACK: usize = 64;
-/// Smallest window for a final of WIDE_MIN or longer. In a window cut close to
-/// 3-7s of speech whisper tends to loop or to spell the words out in fragments,
-/// and that is the length a forced split leaves for the end of a long sentence
+/// With flash attention whisper.cpp reads the encoder output in steps of 256
+/// frames but writes only the frames of the window. In any other size the decoder
+/// also sees what an earlier job left behind, and loops or loses words over it
+const WINDOW_STEP: usize = 256;
+/// Smallest window for a final of WIDE_MIN or longer
 const FINAL_MIN_WINDOW: usize = 512;
 /// Shorter finals ("はい", a cough) keep the small window: they are most of the
 /// finals, and waiting for a bigger one would be felt
 const WIDE_MIN: usize = TARGET_SAMPLE_RATE as usize * 5 / 2; // 2.5s
 
-/// The settings that trade accuracy on short audio against speed
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Decode {
-    /// Encoder window in frames. whisper always encodes a full 30s window no matter
-    /// how short the input is; shrinking it to the actual audio length is the
-    /// dominant speedup for short realtime segments.
-    window: usize,
-    /// Take everything the first pass says as the result. Without it, whisper only
-    /// keeps the text up to its last timestamp and decodes the rest again, which
-    /// can take twice as long but does not keep made-up words after the end
-    single_segment: bool,
-}
-
-impl Decode {
-    /// Nothing cut: slow, only for a final that failed
-    const FULL: Self = Self {
-        window: FULL_WINDOW,
-        single_segment: false,
+/// Encoder window in frames. whisper always encodes a full 30s window no matter how
+/// short the input is; shrinking it to the audio is the dominant speedup for short
+/// realtime segments.
+fn encoder_window(samples: usize, is_final: bool) -> usize {
+    let fitted = samples / SAMPLES_PER_FRAME + WINDOW_SLACK;
+    let floor = if is_final && samples >= WIDE_MIN {
+        FINAL_MIN_WINDOW
+    } else {
+        0
     };
-
-    fn first(samples: usize, is_final: bool) -> Self {
-        let fitted = samples / SAMPLES_PER_FRAME + WINDOW_SLACK;
-        let floor = if is_final && samples >= WIDE_MIN {
-            FINAL_MIN_WINDOW
-        } else {
-            0
-        };
-        Self {
-            window: fitted.max(floor).min(FULL_WINDOW),
-            single_segment: !is_final,
-        }
-    }
+    fitted
+        .max(floor)
+        .next_multiple_of(WINDOW_STEP)
+        .min(FULL_WINDOW)
 }
 
 fn transcribe(
@@ -292,7 +278,7 @@ fn transcribe(
     audio: &[f32],
     language: &str,
     n_threads: i32,
-    decode: Decode,
+    window: usize,
 ) -> Result<String, String> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(Some(language));
@@ -306,8 +292,11 @@ fn transcribe(
     params.set_print_special(false);
     params.set_print_progress(false);
     params.set_print_realtime(false);
-    params.set_single_segment(decode.single_segment);
-    params.set_audio_ctx(decode.window as i32);
+    // Utterances are far shorter than whisper's 30s window. Without this it can
+    // seek past the last timestamp and decode the trailing silence as a second
+    // segment, which takes longer and is what it hallucinates on
+    params.set_single_segment(true);
+    params.set_audio_ctx(window as i32);
     state.full(params, audio).map_err(|e| e.to_string())?;
 
     let mut text = String::new();
@@ -351,6 +340,34 @@ fn is_repetitive(text: &str) -> bool {
     }
     let distinct: std::collections::HashSet<&[char]> = chars.windows(3).collect();
     (distinct.len() as f32) < (chars.len() - 2) as f32 * 0.45
+}
+
+/// In a cut window whisper sometimes says the end of an utterance, or all of it,
+/// twice in a row. Returns the text without the copies. A phrase has to be long to
+/// count: people do say "ありがとうございます" twice.
+fn drop_repeats(text: &str) -> &str {
+    const MIN_PHRASE: usize = 15;
+    // Copies differ in punctuation, so compare without it
+    let letters: Vec<(usize, char)> = text
+        .char_indices()
+        .filter(|(_, c)| c.is_alphanumeric())
+        .collect();
+    let same = |a: &[(usize, char)], b: &[(usize, char)]| a.iter().zip(b).all(|(a, b)| a.1 == b.1);
+
+    let mut end = letters.len();
+    while let Some(phrase) = (MIN_PHRASE..=end / 2).rev().find(|&n| {
+        let copy = &letters[end - n..end];
+        // A loop of a few syllables is not a phrase: is_repetitive() handles those
+        let distinct: std::collections::HashSet<_> =
+            copy.windows(3).map(|w| [w[0].1, w[1].1, w[2].1]).collect();
+        same(&letters[end - 2 * n..end - n], copy) && distinct.len() * 5 >= (n - 2) * 4
+    }) {
+        end -= phrase;
+    }
+    match letters.get(end) {
+        Some(&(copy_start, _)) => text[..copy_start].trim_end(),
+        None => text,
+    }
 }
 
 /// Keeps only the latest partial per utterance; finals are always kept and
@@ -410,35 +427,71 @@ mod tests {
     }
 
     #[test]
-    fn only_longer_finals_get_the_wider_window() {
+    fn windows_are_whole_steps_that_hold_the_audio() {
         let window = |seconds: f32, is_final| {
-            Decode::first((seconds * TARGET_SAMPLE_RATE as f32) as usize, is_final).window
+            encoder_window((seconds * TARGET_SAMPLE_RATE as f32) as usize, is_final)
         };
-        assert_eq!(window(1.7, true), 85 + WINDOW_SLACK);
-        assert_eq!(window(5.0, true), FINAL_MIN_WINDOW);
-        assert_eq!(window(5.0, false), 250 + WINDOW_SLACK);
-        assert_eq!(window(12.0, true), 600 + WINDOW_SLACK);
+        assert_eq!(window(1.7, true), 256);
+        assert_eq!(window(3.0, false), 256);
+        assert_eq!(window(3.0, true), FINAL_MIN_WINDOW);
+        assert_eq!(window(7.0, true), 512);
+        assert_eq!(window(10.7, true), 768);
         assert_eq!(window(60.0, true), FULL_WINDOW);
     }
 
+    #[test]
+    fn phrases_said_twice_in_a_row_are_kept_once() {
+        // All observed with a synthetic voice that said them once
+        assert_eq!(
+            drop_repeats("最後に途中で切れた言葉がないかを、記録と見比べて判断したいと思います。最後に途中で切れた言葉がないかを、記録と見比べて判断したいと思います。"),
+            "最後に途中で切れた言葉がないかを、記録と見比べて判断したいと思います。"
+        );
+        assert_eq!(
+            drop_repeats("まず話している間も、バーの幅が変わらないことを確かめて、バーの幅が変わらないことを確かめて、バーの幅が変わらないことを確かめて"),
+            "まず話している間も、バーの幅が変わらないことを確かめて、"
+        );
+        assert_eq!(
+            drop_repeats("Hello. We talked about performance and memory usage while also discussing the feedback about performance and memory usage while also discussing the feedback about performance and memory usage"),
+            "Hello. We talked about performance and memory usage while also discussing the feedback about performance and memory usage"
+        );
+    }
+
+    #[test]
+    fn other_text_is_left_alone() {
+        for text in [
+            "",
+            "ありがとうございます。ありがとうございます。",
+            "Let's review the quarterly roadmap. The activation rate improved.",
+            // Loops stay whole, so is_repetitive() still sees them
+            "the the the the the the the the the the the the the the the the",
+            "I'm not sure I'm not sure I'm not sure I'm not sure I'm not sure",
+        ] {
+            assert_eq!(drop_repeats(text), text);
+        }
+    }
+
     /// Cuts a recording into utterances the way the app does and prints what each
-    /// setting makes of every final, with the time it took:
+    /// encoder window makes of every final, with the time it took:
     ///
     /// ```sh
     /// afconvert -f WAVE -d LEI16@16000 -c 1 in.aiff out.wav
     /// KOTONOHA_WAV=out.wav KOTONOHA_LANG=ja cargo test --release \
-    ///   --manifest-path src-tauri/Cargo.toml compare_decode -- --ignored --nocapture
+    ///   --manifest-path src-tauri/Cargo.toml compare_windows -- --ignored --nocapture
     /// ```
     #[test]
     #[ignore = "requires the downloaded models and a recording in KOTONOHA_WAV"]
-    fn compare_decode_settings_on_a_recording() {
+    fn compare_windows_on_a_recording() {
         let wav = std::fs::read(std::env::var("KOTONOHA_WAV").expect("KOTONOHA_WAV")).unwrap();
         let language = std::env::var("KOTONOHA_LANG").unwrap_or_else(|_| "ja".into());
         let models = std::path::PathBuf::from(std::env::var("HOME").unwrap())
             .join("Library/Application Support/com.7nohe.kotonoha/models");
         let model = |file: &str| models.join(file).to_str().unwrap().to_string();
 
-        let data = wav.windows(4).position(|w| w == b"data").expect("a WAV file") + 8;
+        let data = wav
+            .windows(4)
+            .position(|w| w == b"data")
+            .expect("a WAV file")
+            + 8;
         let mut audio: Vec<f32> = wav[data..]
             .chunks_exact(2)
             .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
@@ -464,19 +517,18 @@ mod tests {
                 .unwrap();
         let mut state = ctx.create_state().unwrap();
         for utterance in finals {
-            let fitted = utterance.len() / SAMPLES_PER_FRAME + WINDOW_SLACK;
-            println!("\n{:.1}s", utterance.len() as f32 / TARGET_SAMPLE_RATE as f32);
-            for window in [fitted, 512, 768, FULL_WINDOW] {
-                for single_segment in [true, false] {
-                    let decode = Decode {
-                        window: window.max(fitted).min(FULL_WINDOW),
-                        single_segment,
-                    };
-                    let started = Instant::now();
-                    let text = transcribe(&mut state, &utterance, &language, 4, decode).unwrap();
-                    let ms = started.elapsed().as_millis();
-                    println!("  {decode:?} {ms}ms: {text}");
+            let seconds = utterance.len() as f32 / TARGET_SAMPLE_RATE as f32;
+            println!("\n{seconds:.1}s");
+            let smallest = (utterance.len() / SAMPLES_PER_FRAME).next_multiple_of(WINDOW_STEP);
+            for window in [smallest, 512, 768, 1024, 1280, FULL_WINDOW] {
+                if window < smallest {
+                    continue;
                 }
+                let started = Instant::now();
+                let text = transcribe(&mut state, &utterance, &language, 4, window).unwrap();
+                let ms = started.elapsed().as_millis();
+                println!("  window {window} {ms}ms: {text}");
+                println!("    shown: {}", drop_repeats(&text));
             }
         }
     }
