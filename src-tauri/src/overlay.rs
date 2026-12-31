@@ -104,6 +104,13 @@ const PAD_BOTTOM: f64 = 14.0;
 /// frame drifted from where the bar is drawn, so clicks miss it entirely.
 static RESIZE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Window width for the given content width, always even. macOS drops half
+/// points from the window position, so switching between odd and even widths
+/// would shift the centered bar left a little on every collapse and expand.
+fn window_width(content_width: f64) -> f64 {
+    ((content_width + PAD_X * 2.0) / 2.0).ceil() * 2.0
+}
+
 /// Resizes the overlay window to fit its content (logical px, reported by the
 /// frontend's ResizeObserver), keeping the bottom-center anchor fixed so the
 /// bar doesn't visually move when captions grow or shrink.
@@ -115,7 +122,7 @@ pub fn resize_to_content(app: &AppHandle, width: f64, height: f64) -> Result<(),
         .ok_or("overlay window not found")?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
 
-    let new_w = (width + PAD_X * 2.0).ceil();
+    let new_w = window_width(width);
     let new_h = (height + PAD_TOP + PAD_BOTTOM).ceil();
 
     let pos = window
@@ -140,4 +147,25 @@ pub fn resize_to_content(app: &AppHandle, width: f64, height: f64) -> Result<(),
         .set_position(LogicalPosition::new(x, y))
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_width_is_even_and_fits_the_content() {
+        for tenths in 0..10_000 {
+            let content = f64::from(tenths) / 10.0;
+            let width = window_width(content);
+            assert_eq!(width % 2.0, 0.0, "content {content}");
+            assert!(width >= content + PAD_X * 2.0, "content {content}");
+            assert!(width < content + PAD_X * 2.0 + 2.0, "content {content}");
+        }
+    }
+
+    #[test]
+    fn caption_bar_width_is_unchanged() {
+        assert_eq!(window_width(680.0), 704.0);
+    }
 }
