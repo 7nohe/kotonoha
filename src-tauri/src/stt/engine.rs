@@ -175,8 +175,8 @@ fn run(
                     .as_ref()
                     .is_ok_and(|t| is_repetitive(drop_repeats(t)))
             {
-                eprintln!("[stt] final looped, decoding it again with the full window");
-                result = transcribe(&mut state, &audio, job.language, n_threads, FULL_WINDOW);
+                eprintln!("[stt] final looped, decoding it again with a wider window");
+                result = transcribe(&mut state, &audio, job.language, n_threads, RETRY_WINDOW);
             }
             let text = match result {
                 Ok(text) => drop_repeats(&text).to_string(),
@@ -193,6 +193,11 @@ fn run(
             }
 
             if text.is_empty() {
+                retract_if_final(&app, &job.utterance_id, job.source, is_final);
+                continue;
+            }
+            if is_final && is_too_much(&text, audio.len()) {
+                eprintln!("[stt] dropped noise transcribed as speech: {text}");
                 retract_if_final(&app, &job.utterance_id, job.source, is_final);
                 continue;
             }
@@ -253,6 +258,10 @@ const WINDOW_SLACK: usize = 64;
 const WINDOW_STEP: usize = 256;
 /// Smallest window for a final of WIDE_MIN or longer
 const FINAL_MIN_WINDOW: usize = 512;
+/// Window for a final that looped: wider than the first try even for the longest
+/// utterance (12s), cheaper than the full one, and a whole number of steps, which the
+/// full one is not
+const RETRY_WINDOW: usize = 1024;
 /// Shorter finals ("はい", a cough) keep the small window: they are most of the
 /// finals, and waiting for a bigger one would be felt
 const WIDE_MIN: usize = TARGET_SAMPLE_RATE as usize * 5 / 2; // 2.5s
@@ -309,6 +318,10 @@ fn transcribe(
             text.push_str(s);
         }
     }
+    // A lone comma is what is left of a sound that was not speech
+    if !text.contains(char::is_alphanumeric) {
+        return Ok(String::new());
+    }
     Ok(text.trim().to_string())
 }
 
@@ -342,9 +355,28 @@ fn is_repetitive(text: &str) -> bool {
     (distinct.len() as f32) < (chars.len() - 2) as f32 * 0.45
 }
 
+/// On a click or a hum that got past VAD, whisper likes to answer with a stock phrase
+/// ("ご視聴ありがとうございました"). Such a sound is far too short to have said it: only
+/// WIDE_MIN or less, of which the end is the silence that closed the utterance.
+fn is_too_much(text: &str, samples: usize) -> bool {
+    /// Faster than anyone talks, in Japanese characters or pairs of Latin letters
+    const MAX_PER_SECOND: f32 = 9.9;
+    const SILENCE: f32 = 0.6;
+    if samples >= WIDE_MIN {
+        return false;
+    }
+    let spoken: f32 = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .map(|c| if c.is_ascii() { 0.5 } else { 1.0 })
+        .sum();
+    let seconds = samples as f32 / TARGET_SAMPLE_RATE as f32 - SILENCE;
+    spoken > MAX_PER_SECOND * seconds
+}
+
 /// In a cut window whisper sometimes says the end of an utterance, or all of it,
-/// twice in a row. Returns the text without the copies. A phrase has to be long to
-/// count: people do say "ありがとうございます" twice.
+/// twice in a row, or starts over from the beginning. Returns the text without the
+/// copies. A phrase has to be long to count: people do say "ありがとうございます" twice.
 fn drop_repeats(text: &str) -> &str {
     const MIN_PHRASE: usize = 15;
     // Copies differ in punctuation, so compare without it
@@ -352,17 +384,27 @@ fn drop_repeats(text: &str) -> &str {
         .char_indices()
         .filter(|(_, c)| c.is_alphanumeric())
         .collect();
+    // A loop of a few syllables is not a phrase: is_repetitive() handles those
+    let is_phrase = |part: &[(usize, char)]| {
+        let distinct: std::collections::HashSet<_> =
+            part.windows(3).map(|w| [w[0].1, w[1].1, w[2].1]).collect();
+        distinct.len() * 5 >= (part.len() - 2) * 4
+    };
     let same = |a: &[(usize, char)], b: &[(usize, char)]| a.iter().zip(b).all(|(a, b)| a.1 == b.1);
 
     let mut end = letters.len();
     while let Some(phrase) = (MIN_PHRASE..=end / 2).rev().find(|&n| {
         let copy = &letters[end - n..end];
-        // A loop of a few syllables is not a phrase: is_repetitive() handles those
-        let distinct: std::collections::HashSet<_> =
-            copy.windows(3).map(|w| [w[0].1, w[1].1, w[2].1]).collect();
-        same(&letters[end - 2 * n..end - n], copy) && distinct.len() * 5 >= (n - 2) * 4
+        same(&letters[end - 2 * n..end - n], copy) && is_phrase(copy)
     }) {
         end -= phrase;
+    }
+    // Started over but stopped early: the end is a copy of the beginning
+    if let Some(n) = (MIN_PHRASE..=end / 2)
+        .rev()
+        .find(|&n| same(&letters[..n], &letters[end - n..end]) && is_phrase(&letters[..n]))
+    {
+        end -= n;
     }
     match letters.get(end) {
         Some(&(copy_start, _)) => text[..copy_start].trim_end(),
@@ -454,6 +496,31 @@ mod tests {
             drop_repeats("Hello. We talked about performance and memory usage while also discussing the feedback about performance and memory usage while also discussing the feedback about performance and memory usage"),
             "Hello. We talked about performance and memory usage while also discussing the feedback about performance and memory usage"
         );
+    }
+
+    #[test]
+    fn a_second_start_is_dropped() {
+        assert_eq!(
+            drop_repeats("こんにちは、これはコトノハの字幕のテストです。来週の会議の予定を確認します。こんにちは、これはコトノハの字幕のテストです。"),
+            "こんにちは、これはコトノハの字幕のテストです。来週の会議の予定を確認します。"
+        );
+    }
+
+    #[test]
+    fn stock_phrases_on_noise_are_dropped() {
+        let samples = |seconds: f32| (seconds * TARGET_SAMPLE_RATE as f32) as usize;
+        // Observed with nobody speaking
+        for seconds in [1.1, 1.3, 1.6, 1.7, 2.0] {
+            assert!(is_too_much("ご視聴ありがとうございました。", samples(seconds)));
+        }
+        assert!(is_too_much("I'm going to go to the next one.", samples(1.7)));
+        // Short things people do say. The audio has at least 0.3s before the speech
+        // and 0.6s of silence after it
+        assert!(!is_too_much("はい", samples(1.2)));
+        assert!(!is_too_much("そうですね。", samples(1.6)));
+        assert!(!is_too_much("ありがとうございます。", samples(1.65)));
+        assert!(!is_too_much("Thank you.", samples(1.6)));
+        assert!(!is_too_much("ご視聴ありがとうございました。", samples(2.6)));
     }
 
     #[test]
