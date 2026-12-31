@@ -29,6 +29,9 @@ const DIGITAL_SILENCE: f32 = 1e-4;
 pub enum SegmenterOutput {
     Partial(Vec<f32>),
     Final(Vec<f32>),
+    /// A final that ends at `at` without a pause: the speaker was still talking. The
+    /// audio goes on past it, and the next utterance starts from there.
+    Cut { audio: Vec<f32>, at: usize },
 }
 
 /// whisper.cpp's VAD context accumulates internal state across calls, making
@@ -144,8 +147,15 @@ impl UtteranceState {
         if self.buffer.len() >= MAX_UTTERANCE {
             // Still talking: cut where it is quietest rather than mid-word, and
             // keep the rest as the beginning of the next utterance
-            let rest = self.buffer.split_off(quietest_split(&self.buffer));
-            return Some(SegmenterOutput::Final(self.take_buffer(rest)));
+            let at = quietest_split(&self.buffer);
+            let paused = is_pause(&self.buffer, at);
+            let mut audio = self.take_buffer(Vec::new());
+            self.buffer.extend_from_slice(&audio[at..]);
+            if paused {
+                audio.truncate(at);
+                return Some(SegmenterOutput::Final(audio));
+            }
+            return Some(SegmenterOutput::Cut { audio, at });
         }
 
         let due = self
@@ -190,6 +200,19 @@ fn quietest_split(buffer: &[f32]) -> usize {
         start += STEP;
     }
     best.1
+}
+
+/// Whether the speaker paused at `at`, as opposed to the moment of quiet that a "k" or a
+/// "t" makes in the middle of a word: all of SPLIT_WINDOW has to be quiet.
+fn is_pause(buffer: &[f32], at: usize) -> bool {
+    const STEP: usize = SR / 50; // 20ms
+    /// Relative to the utterance: -26dB
+    const QUIET: f32 = 0.05;
+    let level = |part: &[f32]| (part.iter().map(|s| s * s).sum::<f32>() / part.len() as f32).sqrt();
+    let limit = level(buffer) * QUIET;
+    buffer[at.saturating_sub(SPLIT_WINDOW / 2)..(at + SPLIT_WINDOW / 2).min(buffer.len())]
+        .chunks(STEP)
+        .all(|step| level(step) <= limit)
 }
 
 fn create_vad(model_path: &str) -> Result<WhisperVadContext, String> {
@@ -281,6 +304,25 @@ mod tests {
         assert!(breath.contains(&finals[0].len()));
         assert_eq!(finals[0].len() + s.buffer.len(), ticks * TICK);
         assert!(s.in_speech, "the rest continues as the next utterance");
+    }
+
+    #[test]
+    fn a_cut_without_a_pause_keeps_what_follows_it() {
+        let mut s = UtteranceState::new();
+        let ticks = MAX_UTTERANCE / TICK;
+        let mut last = None;
+        for i in 0..ticks {
+            // Quieter for a moment, as between two sounds of a word
+            let level = if i == ticks - 5 { 0.1 } else { 0.5 };
+            last = tick(&mut s, level, true, true);
+        }
+        let Some(SegmenterOutput::Cut { audio, at }) = last else {
+            panic!("expected a cut");
+        };
+        assert_eq!(audio.len(), ticks * TICK);
+        assert!(((ticks - 5) * TICK..(ticks - 4) * TICK).contains(&at));
+        assert_eq!(s.buffer, audio[at..]);
+        assert!(s.in_speech);
     }
 
     #[test]

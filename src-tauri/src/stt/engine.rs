@@ -13,6 +13,8 @@ use crate::audio::TARGET_SAMPLE_RATE;
 use crate::events::{emit_pipeline_error, SourceKind, TranscriptEvent, EV_TRANSCRIPT};
 use crate::translate::queue::{TranslationQueue, TranslationRequest};
 
+use super::stitch::{repair_start, split_at_cut};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum JobKind {
     Partial,
@@ -24,6 +26,8 @@ pub struct TranscribeJob {
     pub utterance_id: String,
     pub kind: JobKind,
     pub audio: Vec<f32>,
+    /// Where a final ends if it had to be cut mid-speech: `audio` goes on past it
+    pub cut: Option<usize>,
     /// Language passed to whisper ("ja" / "en")
     pub language: &'static str,
     /// Whether the finalized utterance should be sent to the translation queue
@@ -141,6 +145,9 @@ fn run(
         / 2)
     .clamp(2, 8) as i32;
 
+    // Per source, how a sentence cut mid-speech went on
+    let mut unfinished: HashMap<SourceKind, String> = HashMap::new();
+
     while let Ok(job) = job_rx.recv() {
         // Drain queued jobs in one batch and drop stale partials
         let mut pending = vec![job];
@@ -160,13 +167,40 @@ fn run(
 
             let is_final = job.kind == JobKind::Final;
             let started = Instant::now();
-            let mut result = transcribe(
-                &mut state,
-                &audio,
-                job.language,
-                n_threads,
-                encoder_window(audio.len(), is_final),
-            );
+            let mut decode = |audio: &[f32], window: usize| {
+                transcribe(&mut state, audio, job.language, n_threads, window)
+            };
+            let whole = job.cut.map(|at| {
+                let text = decode(&audio, encoder_window(audio.len(), true));
+                audio.truncate(at);
+                text
+            });
+            let mut result = decode(&audio, encoder_window(audio.len(), is_final));
+            // How the previous utterance of this source went on, if it was cut
+            let expected = if is_final {
+                unfinished.remove(&job.source)
+            } else {
+                unfinished.get(&job.source).cloned()
+            };
+            if let (Ok(text), Some(Ok(whole))) = (&mut result, whole) {
+                // A loop says nothing about what was said
+                let split = Some(whole.as_str())
+                    .filter(|whole| !is_repetitive(whole))
+                    .and_then(|whole| split_at_cut(text, whole));
+                if let Some((heard, rest)) = split {
+                    if heard.len() < text.len() {
+                        eprintln!(
+                            "[stt] dropped an ending nobody said: {}",
+                            &text[heard.len()..]
+                        );
+                    }
+                    unfinished.insert(job.source, rest.to_string());
+                    *text = heard.to_string();
+                }
+            }
+            if let (Ok(text), Some(expected)) = (&mut result, expected) {
+                *text = repair_start(text, &expected);
+            }
             // A loop would drop the whole utterance. Partials get another chance
             // with more audio anyway, a final has only this one
             if is_final
@@ -176,7 +210,7 @@ fn run(
                     .is_ok_and(|t| is_repetitive(drop_repeats(t)))
             {
                 eprintln!("[stt] final looped, decoding it again with a wider window");
-                result = transcribe(&mut state, &audio, job.language, n_threads, RETRY_WINDOW);
+                result = decode(&audio, RETRY_WINDOW);
             }
             let text = match result {
                 Ok(text) => drop_repeats(&text).to_string(),
@@ -566,16 +600,17 @@ mod tests {
         audio.resize(audio.len() + TARGET_SAMPLE_RATE as usize * 2, 0.0);
 
         let mut segmenter = Segmenter::new(&model("ggml-silero-v5.1.2.bin")).unwrap();
-        let mut finals: Vec<Vec<f32>> = audio
-            .chunks(TARGET_SAMPLE_RATE as usize / 10)
-            .filter_map(|chunk| match segmenter.push(chunk, None) {
-                Some(SegmenterOutput::Final(utterance)) => Some(utterance),
-                _ => None,
-            })
-            .collect();
-        if let Some(SegmenterOutput::Final(utterance)) = segmenter.flush() {
-            finals.push(utterance);
+        // Each final with where it was cut, if it was
+        let mut finals: Vec<(Vec<f32>, Option<usize>)> = Vec::new();
+        let mut add = |output| match output {
+            Some(SegmenterOutput::Final(utterance)) => finals.push((utterance, None)),
+            Some(SegmenterOutput::Cut { audio, at }) => finals.push((audio, Some(at))),
+            _ => {}
+        };
+        for chunk in audio.chunks(TARGET_SAMPLE_RATE as usize / 10) {
+            add(segmenter.push(chunk, None));
         }
+        add(segmenter.flush());
 
         let mut ctx_params = WhisperContextParameters::default();
         ctx_params.flash_attn(true);
@@ -583,9 +618,18 @@ mod tests {
             WhisperContext::new_with_params(&model("ggml-large-v3-turbo-q5_0.bin"), ctx_params)
                 .unwrap();
         let mut state = ctx.create_state().unwrap();
-        for utterance in finals {
+        for (mut utterance, cut) in finals {
+            let whole = cut.map(|at| {
+                let window = encoder_window(utterance.len(), true);
+                let text = transcribe(&mut state, &utterance, &language, 4, window).unwrap();
+                utterance.truncate(at);
+                text
+            });
             let seconds = utterance.len() as f32 / TARGET_SAMPLE_RATE as f32;
             println!("\n{seconds:.1}s");
+            if let Some(whole) = &whole {
+                println!("  cut mid-speech, with what follows: {whole}");
+            }
             let smallest = (utterance.len() / SAMPLES_PER_FRAME).next_multiple_of(WINDOW_STEP);
             for window in [smallest, 512, 768, 1024, 1280, FULL_WINDOW] {
                 if window < smallest {
@@ -595,7 +639,9 @@ mod tests {
                 let text = transcribe(&mut state, &utterance, &language, 4, window).unwrap();
                 let ms = started.elapsed().as_millis();
                 println!("  window {window} {ms}ms: {text}");
-                println!("    shown: {}", drop_repeats(&text));
+                let heard = whole.as_deref().and_then(|w| split_at_cut(&text, w));
+                let shown = heard.map_or(text.as_str(), |(heard, _)| heard);
+                println!("    shown: {}", drop_repeats(shown));
             }
         }
     }

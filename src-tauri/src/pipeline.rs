@@ -126,9 +126,10 @@ fn start_with(
             let mut raw = Vec::with_capacity(max_read);
             let mut current_id: Option<String> = None;
             let mut submit = |output: SegmenterOutput| {
-                let (kind, audio) = match output {
-                    SegmenterOutput::Partial(a) => (JobKind::Partial, a),
-                    SegmenterOutput::Final(a) => (JobKind::Final, a),
+                let (kind, audio, cut) = match output {
+                    SegmenterOutput::Partial(a) => (JobKind::Partial, a, None),
+                    SegmenterOutput::Final(a) => (JobKind::Final, a, None),
+                    SegmenterOutput::Cut { audio, at } => (JobKind::Final, audio, Some(at)),
                 };
                 // A backlogged engine drops stale partials anyway — don't even queue them
                 if kind == JobKind::Partial && engine.has_backlog() {
@@ -145,6 +146,7 @@ fn start_with(
                     utterance_id: id,
                     kind,
                     audio,
+                    cut,
                     language,
                     translate,
                 });
